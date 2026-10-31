@@ -44,6 +44,7 @@
 
 #include "d3d8_xbox.h"
 #include "d3d8_internal.h"
+#include "d3d8_swizzle.h"
 #include "hle_d3d8_record.h"
 
 /* Reads a RECOMP_* switch; see xbox_memory_layout.h. Declared here rather than
@@ -146,6 +147,21 @@ static uint32_t level_dim(uint32_t d, uint32_t level)
 static uint32_t level_rows(uint32_t fmt, uint32_t h)
 {
     return d3d8_format_is_compressed((D3DFORMAT)fmt) ? (h + 3) / 4 : h;
+}
+
+/* A DXT texture whose top level is not a multiple of 4 each way. D3D11 refuses
+ * a block-compressed texture like that outright, so it never reached the host:
+ * Medal of Honor: Frontline binds a 2x2 DXT1 in its levels, and every bind
+ * retried the create, which failed inside D3D11 with a first-chance C++
+ * exception -- 3,204 of them in two minutes, each one a stack dump in the log.
+ * Rounding the host texture up to 4x4 would be wrong, since the title samples
+ * the whole 0..1 range of a 2x2 one. So these are decoded on the CPU into
+ * LIN_A8R8G8B8 at upload instead (decode_upload). Lower levels of a texture
+ * whose top level is a multiple of 4 are fine as they are. */
+static int decode_on_cpu(const texture_layout *t)
+{
+    return d3d8_format_dxt_block_bytes(t->fmt) != 0 &&
+           ((t->width | t->height) & 3u) != 0;
 }
 
 /* Reads the guest pixel container. 0 with a skip counter bumped if the
@@ -440,11 +456,39 @@ static int texels_changed(texture_entry *e, const texture_layout *t,
     return 1;
 }
 
+/* upload() for decode_on_cpu textures: every level decoded to ARGB, which is
+ * LIN_A8R8G8B8's layout. */
+static void decode_upload(IDirect3DTexture8 *host, const texture_layout *t)
+{
+    const uint8_t *src = (const uint8_t *)HLE_PTR(CONTIG_BASE + t->phys);
+    uint32_t l, x, y;
+
+    for (l = 0; l < t->levels; l++) {
+        uint32_t w = level_dim(t->width, l), h = level_dim(t->height, l);
+        D3DLOCKED_RECT lr;
+
+        if (FAILED(host_LockRect(host, l, &lr, NULL, 0)))
+            return;
+        for (y = 0; y < h; y++) {
+            uint32_t *row = (uint32_t *)((uint8_t *)lr.pBits + (size_t)y * (size_t)lr.Pitch);
+            for (x = 0; x < w; x++)
+                if (!d3d8_dxt_decode_texel(src, t->fmt, x, y, w, &row[x]))
+                    row[x] = 0;
+        }
+        host_UnlockRect(host, l);
+        src += (size_t)d3d8_row_pitch((D3DFORMAT)t->fmt, w) * level_rows(t->fmt, h);
+    }
+}
+
 static void upload(IDirect3DTexture8 *host, const texture_layout *t)
 {
     const uint8_t *src = (const uint8_t *)HLE_PTR(CONTIG_BASE + t->phys);
     uint32_t l, y;
 
+    if (decode_on_cpu(t)) {
+        decode_upload(host, t);
+        return;
+    }
     for (l = 0; l < t->levels; l++) {
         uint32_t w = level_dim(t->width, l), h = level_dim(t->height, l);
         uint32_t pitch = d3d8_row_pitch((D3DFORMAT)t->fmt, w);
@@ -990,7 +1034,8 @@ static IDirect3DTexture8 *host_texture(IDirect3DDevice8 *dev, uint32_t va)
     if (!e)
         return NULL;
     if (FAILED(host_CreateTexture(dev, t.width, t.height, t.levels, 0,
-                                  (D3DFORMAT)t.fmt, D3DPOOL_MANAGED, &e->host)) ||
+                                  decode_on_cpu(&t) ? D3DFMT_LIN_A8R8G8B8 : (D3DFORMAT)t.fmt,
+                                  D3DPOOL_MANAGED, &e->host)) ||
         !e->host) {
         memset(e, 0, sizeof *e);
         g_skip_create++;
