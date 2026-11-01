@@ -516,6 +516,30 @@ int xbox_Nv2aMirrorCounter(uint32_t device_ptr_va,
  * so the thread can tell a quiet spell from a busy one (nv2a_ack_wait). */
 static LONG g_ack_activity;
 
+/* A handshake about to start (xbox_NV2A_AckNudge): wakes the ack thread from
+ * its idle wait and has it yield between passes for 100 us, instead of
+ * sleeping while the guest spins on the bit. */
+static volatile LONG g_ack_nudged;
+static HANDLE g_ack_nudge_event;
+
+/* Called by a replacement just before the XDK sets a busy bit and spins on it
+ * (CDevice_KickOff's PFB flush, hle_d3d8_vertex.c). Without it the first kick
+ * after a quiet spell waited out the idle wait -- up to 500 us on Windows --
+ * and Medal of Honor: Frontline, whose kicks come more than a millisecond
+ * apart, spent 12.7% of its main thread in that spin in a level. */
+void xbox_NV2A_AckNudge(void)
+{
+    static int on = -1;
+
+    if (on < 0)
+        on = xbox_EnvSwitch("RECOMP_NV2A_ACK_NUDGE", 1);
+    if (!on)
+        return;
+    InterlockedExchange(&g_ack_nudged, 1);
+    if (g_ack_nudge_event)
+        SetEvent(g_ack_nudge_event);
+}
+
 static void counter_mirrors_tick(void)
 {
     for (int i = 0; i < g_counter_mirror_count; i++) {
@@ -2684,7 +2708,7 @@ static void nv2a_ack_wait(void)
     static int        idle_us = -1, busy_us, stats;
     static host_timer *timer;
     static LONG       seen;
-    static LONGLONG   quiet_since, qpf;
+    static LONGLONG   quiet_since, qpf, nudge_until;
     static int        busy_quiet_passes, last_wait = ACK_YIELDED;
     static struct {
         int64_t  since_ns, cpu_ns;
@@ -2724,6 +2748,12 @@ static void nv2a_ack_wait(void)
         st.cpu_ns = ack_thread_cpu_ns();
     }
     QueryPerformanceCounter(&now);
+    /* A nudge: the bit is set microseconds from now, so yield for 100 us
+     * rather than count it as activity, which would yield for a whole
+     * millisecond after every kick (a core's worth for a title that kicks
+     * every couple of milliseconds). The change it then finds is activity. */
+    if (InterlockedExchange(&g_ack_nudged, 0))
+        nudge_until = now.QuadPart + qpf / 10000;
     if (g_ack_activity != seen) {
         seen = g_ack_activity;
         quiet_since = now.QuadPart;
@@ -2750,6 +2780,12 @@ static void nv2a_ack_wait(void)
             st.cpu_ns = cpu;
         }
     }
+    if (now.QuadPart < nudge_until) {
+        Sleep(0);
+        last_wait = ACK_YIELDED;
+        st.yields++;
+        return;
+    }
     if (now.QuadPart - quiet_since < qpf / 1000) {
         /* Busy: a waiter may be spinning on another core. */
         if (busy_us && ++busy_quiet_passes > ACK_BUSY_YIELDS
@@ -2769,7 +2805,9 @@ static void nv2a_ack_wait(void)
         st.yields++;
         return;
     }
-    if (host_timer_wait_us_coarse(timer, idle_us, 50) == HOST_WAIT_NOT_ARMED)
+    if ((g_ack_nudge_event
+             ? host_timer_wait_us_or_event(timer, idle_us, g_ack_nudge_event, 50)
+             : host_timer_wait_us_coarse(timer, idle_us, 50)) == HOST_WAIT_NOT_ARMED)
         Sleep(1);
     last_wait = ACK_SLEPT_IDLE;
     st.idle_sleeps++;
@@ -2941,6 +2979,8 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
 static void xbox_Nv2aAckStart(void)
 {
     g_nv2a_ack_stop = 0;
+    if (!g_ack_nudge_event)
+        g_ack_nudge_event = CreateEventW(NULL, FALSE, FALSE, NULL);   /* auto-reset */
     g_nv2a_ack_thread = CreateThread(NULL, 0, nv2a_ack_thread,
                                      g_nv2a_memory, 0, NULL);
     if (g_nv2a_ack_thread) {
