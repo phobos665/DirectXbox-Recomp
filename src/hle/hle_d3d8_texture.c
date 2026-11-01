@@ -69,7 +69,14 @@ int hle_d3d8_trace_on(void);
 #define COMMON_TYPE_SURFACE  0x00050000u
 #define FORMAT_CUBEMAP       0x00000004u
 #define XFMT_P8              0x0B
-#define TEXTURE_CACHE        512
+/* Entries, not memory: tex_budget() is what limits memory. At 512 Medal of
+ * Honor: Frontline's first level, which binds more distinct textures than
+ * that, kept the cache full at 20 MB of a 256 MB budget and released 17,630
+ * textures for a slot in 110 s. Each came back as a host texture create and an
+ * upload, up to ~10 a frame, which is what took its heaviest scene to 30 fps.
+ * The bind lookup goes through g_tex_index, so more entries cost it nothing. */
+#define TEXTURE_CACHE        4096
+#define TEX_INDEX_SIZE       8192u   /* a power of 2 */
 #define FB_SCREEN            1
 #define FB_DEPTH             2
 #define MAX_STAGES           4
@@ -98,6 +105,7 @@ typedef struct {
      * this is the checksum of that palette (0: not known, bake again). */
     int                p8;
     uint32_t           pal_sum;
+    uint32_t           pal_addr;        /* where that palette was */
     /* What this entry counts against the texture budget: set only for an
      * entry uploaded from guest texels, which can be rebuilt from them, and
      * 0 for everything the host drew (render targets, the frame buffer). */
@@ -106,6 +114,10 @@ typedef struct {
 
 static texture_entry g_textures[TEXTURE_CACHE];
 static int           g_texture_count;
+/* Where a guest identity was last found: g_textures index + 1, 0 for none. A
+ * hint only, checked against the entry's identity on every use; a miss falls
+ * back to the scan, which refreshes it. */
+static uint16_t      g_tex_index[TEX_INDEX_SIZE];
 static IDirect3DTexture8 *g_bound[MAX_STAGES];
 /* The Size word of what each stage last had bound: the image rectangle and
  * pitch the hardware keeps when SwitchTexture changes only the offset and
@@ -117,7 +129,7 @@ static texture_entry *g_bound_entry[MAX_STAGES];
  * the checksum of what the host stage palette holds (0: not known). */
 static uint32_t g_pal_data[MAX_STAGES];
 static uint32_t g_pal_sum[MAX_STAGES];
-static unsigned long g_pal_variants, g_pal_switches, g_pal_rebakes, g_pal_first;
+static unsigned long g_pal_variants, g_pal_switches, g_pal_rebakes, g_pal_first, g_pal_animated;
 static unsigned long g_midframe_changes;
 /* Re-uploads of a texture still bound from an earlier frame (refresh_bound). */
 static unsigned long g_held_refreshes;
@@ -293,9 +305,16 @@ static int read_layout(uint32_t va, texture_layout *t)
      * (sar branches, a memcpy jump-table arm, CF after repe cmpsb). With
      * those fixed, MvC2 runs clean with P8 on and draws its character select
      * fully textured, where with it off the screen stayed white. */
-    if (t->fmt == XFMT_P8 && !xbox_EnvSwitch("RECOMP_HLE_D3D8_P8", 1)) {
-        g_skip_format++;
-        return 0;
+    if (t->fmt == XFMT_P8) {
+        /* Read once: this runs on every P8 bind, and a getenv each time was
+         * 3.5% of Medal of Honor: Frontline's main thread in a level. */
+        static int p8_on = -1;
+        if (p8_on < 0)
+            p8_on = xbox_EnvSwitch("RECOMP_HLE_D3D8_P8", 1);
+        if (!p8_on) {
+            g_skip_format++;
+            return 0;
+        }
     }
     if (d3d8_format_bpp((D3DFORMAT)t->fmt) == 0) {
         /* Say which format, once each. The count alone says a title's textures
@@ -949,11 +968,22 @@ static IDirect3DTexture8 *host_texture(IDirect3DDevice8 *dev, uint32_t va)
             return fb;
     }
 
-    for (i = 0; i < g_texture_count; i++) {
-        texture_entry *c = &g_textures[i];
-        if (c->host && c->va == va && c->data == data && c->format == format && c->size == size) {
-            e = c;
-            break;
+    {
+        uint32_t slot = ((va >> 4) ^ (data >> 7) ^ (format * 0x9E3779B1u >> 13) ^ size) &
+                        (TEX_INDEX_SIZE - 1u);
+        uint32_t hint = g_tex_index[slot];
+
+        if (hint) {
+            texture_entry *c = &g_textures[hint - 1u];
+            if (c->host && c->va == va && c->data == data && c->format == format && c->size == size)
+                e = c;
+        }
+        for (i = 0; !e && i < g_texture_count; i++) {
+            texture_entry *c = &g_textures[i];
+            if (c->host && c->va == va && c->data == data && c->format == format && c->size == size) {
+                e = c;
+                g_tex_index[slot] = (uint16_t)(i + 1);
+            }
         }
     }
     /* RECOMP_HLE_D3D8_TEX_PROBE=<w>x<h>: every lookup of a texture that size,
@@ -1081,6 +1111,29 @@ static uint32_t palette_sum(uint32_t phys)
     return h ? h : 1u;
 }
 
+/* palette_sum of a stage's current palette, hashed again only when its bytes
+ * differ from the copy kept here. sync_palette runs before every draw for
+ * every stage with a P8 texture, and the byte-at-a-time hash was 8.2% of
+ * Medal of Honor: Frontline's main thread in a level, where a 1 KB memcmp
+ * against the last palette costs a few dozen nanoseconds. Same answer as
+ * palette_sum every time, in-place edits to a palette included. */
+static uint32_t stage_palette_sum(uint32_t stage)
+{
+    static struct { uint32_t phys, sum; uint8_t bytes[1024]; } c[MAX_STAGES];
+    uint32_t phys = g_pal_data[stage];
+    const uint8_t *p;
+
+    if (!phys)
+        return GREY_RAMP_SUM;
+    p = (const uint8_t *)HLE_PTR(CONTIG_BASE + phys);
+    if (c[stage].sum && c[stage].phys == phys && memcmp(c[stage].bytes, p, 1024u) == 0)
+        return c[stage].sum;
+    c[stage].phys = phys;
+    memcpy(c[stage].bytes, p, 1024u);
+    c[stage].sum = palette_sum(phys);
+    return c[stage].sum;
+}
+
 /* Give the host's stage palette the guest's current one.
  *
  * dev_SetPalette re-expands whatever texture the host has bound to that
@@ -1104,6 +1157,7 @@ static void bake(IDirect3DDevice8 *dev, uint32_t stage, texture_entry *e,
     d3d8_base_set_palette((IDirect3DBaseTexture8 *)e->host, stage);
     upload(e->host, t);
     e->pal_sum = sum;
+    e->pal_addr = g_pal_data[stage];
 }
 
 /* Make the P8 texture bound to a stage show the palette the guest has for
@@ -1120,18 +1174,29 @@ static void bake(IDirect3DDevice8 *dev, uint32_t stage, texture_entry *e,
  * cache entry of its own, found by the palette's checksum and evicted like any
  * other -- and a draw switches the stage to the one that matches. A palette
  * edited in place changes the checksum, and so the texture, on the next draw.
- * The cost per P8 stage per draw is a 1 KB checksum. */
+ * The cost per P8 stage per draw is a 1 KB compare (stage_palette_sum).
+ *
+ * That suits a palette that comes back, not one rewritten for good. Medal of
+ * Honor: Frontline animates 14 palettes in place, a new one each frame: of 6,000
+ * variants traced none was ever drawn twice, and making ~12 host textures a
+ * frame for them (with the budget's releases behind them) took its busiest
+ * scene to 30 fps. So a texture keeps at most PAL_VARIANTS_PER_ADDRESS variants
+ * for one palette address, and past that the oldest is baked again in place.
+ * RECOMP_HLE_D3D8_PAL_REBAKE=0 makes a new one every time. */
+#define PAL_VARIANTS_PER_ADDRESS 4
+
 static void sync_palette(IDirect3DDevice8 *dev, uint32_t stage)
 {
-    texture_entry *e = g_bound_entry[stage], *v = NULL;
+    static int rebake = -1;
+    texture_entry *e = g_bound_entry[stage], *v = NULL, *oldest = NULL;
     unsigned long now;
     texture_layout t;
     uint32_t sum;
-    int i;
+    int i, same_address = 0;
 
     if (!e || !e->p8 || !e->host)
         return;
-    sum = palette_sum(g_pal_data[stage]);
+    sum = stage_palette_sum(stage);
     if (e->pal_sum == sum)
         return;
     if (!read_layout(e->va, &t))
@@ -1154,8 +1219,30 @@ static void sync_palette(IDirect3DDevice8 *dev, uint32_t stage)
             v = c;
             break;
         }
+        if (c->host && c->p8 && c->pal_addr == g_pal_data[stage] && c->data == e->data &&
+            c->format == e->format && c->size == e->size) {
+            uint32_t s;
+            int held = 0;
+            /* Bound on another stage: a draw may be about to use it. */
+            for (s = 0; s < MAX_STAGES; s++)
+                held |= s != stage && g_bound[s] == c->host;
+            if (!held) {
+                same_address++;
+                if (!oldest || c->used_swap < oldest->used_swap)
+                    oldest = c;
+            }
+        }
     }
-    if (v) {
+    if (rebake < 0)
+        rebake = xbox_EnvSwitch("RECOMP_HLE_D3D8_PAL_REBAKE", 1);
+    if (!v && rebake && same_address >= PAL_VARIANTS_PER_ADDRESS) {
+        v = oldest;
+        v->va = e->va;
+        v->checksum = e->checksum;
+        v->checked_swap = now;
+        bake(dev, stage, v, &t, sum);
+        g_pal_animated++;
+    } else if (v) {
         g_pal_switches++;
         /* The texels are shared by every variant, and only the one the bind
          * found was checked this frame. */
@@ -1185,6 +1272,24 @@ static void sync_palette(IDirect3DDevice8 *dev, uint32_t stage)
         bake(dev, stage, v, &t, sum);
         g_pal_variants++;
         entry_count(v, &t);
+        /* RECOMP_HLE_D3D8_PAL_TRACE=<first swap>:<lines>: each variant made,
+         * to tell a palette the title really changes from a texture paired
+         * with a palette it is not drawn with. */
+        {
+            static long first = -2, lines;
+            if (first == -2) {
+                const char *tr = getenv("RECOMP_HLE_D3D8_PAL_TRACE");
+                first = -1;
+                if (tr)
+                    sscanf(tr, "%ld:%ld", &first, &lines);
+            }
+            if (first >= 0 && (long)now >= first && lines > 0) {
+                lines--;
+                fprintf(stderr, "[PAL-TRACE] swap %lu stage %u texture 0x%08X data 0x%08X "
+                        "%ux%u palette 0x%08X sum 0x%08X\n", now, (unsigned)stage, v->va,
+                        v->data, t.width, t.height, g_pal_data[stage], sum);
+            }
+        }
     }
     v->used_swap = now;
     host_stage_palette(dev, stage, sum);
@@ -1837,8 +1942,9 @@ static void report(void)
         if (g_pal_variants || g_pal_switches || g_pal_first)
             fprintf(stderr, "[HLE-D3D8] shadow palettes: %lu baked after upload, "
                     "%lu more made for another palette, %lu draws switched to "
-                    "one, %lu re-baked for new texels\n",
-                    g_pal_first, g_pal_variants, g_pal_switches, g_pal_rebakes);
+                    "one, %lu re-baked for new texels, %lu re-baked for a palette "
+                    "rewritten in place\n",
+                    g_pal_first, g_pal_variants, g_pal_switches, g_pal_rebakes, g_pal_animated);
         last = now;
     }
 }
