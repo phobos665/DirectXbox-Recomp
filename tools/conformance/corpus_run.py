@@ -53,6 +53,7 @@ def lift_all(dll_bytes, map_text, wanted):
     Returns (ordered [(symbol, C)], sections, image_base).
     """
     from tools.recomp import config
+    from tools.recomp import localregs
     from tools.recomp.translator import FunctionTranslator
 
     base, symbols = image.parse_map(map_text)
@@ -95,7 +96,8 @@ def lift_all(dll_bytes, map_text, wanted):
                 continue
             done.add(name)
             start, end, code = extents[name]
-            body = translator.translate_function(start, func_db[start])
+            body = localregs.finish(
+                translator.translate_function(start, func_db[start]))
             order.append((name, body))
             # An instruction the lifter did not handle becomes a bare comment.
             # That is a silent no-op: the comparison can still pass while the
