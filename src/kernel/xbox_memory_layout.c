@@ -2092,6 +2092,31 @@ void xbox_GuestLockRestoreForKernel(int held)
         g_guest_since_ns = t_resv_since;    /* nobody else ran: same turn */
 }
 
+int xbox_GuestLockUncontended(void)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    int32_t waiters = __atomic_load_n(&g_guest_lock_waiters, __ATOMIC_ACQUIRE);
+#else
+    int32_t waiters = g_guest_lock_waiters;
+#endif
+
+    return xbox_GuestLockOn() && g_guest_cs_ready && g_guest_thread &&
+           g_guest_depth > 0 && waiters == 0 &&
+           !park_on() && !xbox_GuestConcurrencyOn();
+}
+
+void xbox_GuestLockNewQuantum(void)
+{
+    g_guest_since_ns = host_time_ns();
+}
+
+void xbox_GuestLockLetIn(int may_block, uint32_t ordinal)
+{
+    int held = xbox_GuestLockDropForKernel(may_block, ordinal);
+    t_resv_at = INT64_MIN;      /* every waiter there is began during the call */
+    xbox_GuestLockRestoreForKernel(held);
+}
+
 /* A host sleep from guest context -- a title override that waits on a flag
  * between passes. Sleep() is a host call, not a kernel call, so nothing else
  * releases the guest lock around it, and no back edge is reached while it
