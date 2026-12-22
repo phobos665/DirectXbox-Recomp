@@ -97,6 +97,7 @@ typedef struct {
  * voice exists. */
 static uint32_t g_out_channels = 2u;
 static float    g_fold[RECOMP_SPEAKERS][RECOMP_FOLD_MAX_CHANNELS];
+static int      g_centre_fold_all;   /* RECOMP_AUDIO_CENTRE_FOLD=1, read with g_fold */
 #define MIX_FRAME_BYTES (g_out_channels * 4u)
 #define MAX_RATIO       8.0f
 
@@ -174,6 +175,11 @@ static int effective_mix(uint32_t slot, uint32_t channels, RecompAudioMix *out)
         return 0;
     if (m->set) {
         *out = m->mix;
+        if (!sub)   /* a stereo voice heard directly (audio_speakers.h); a mix-in
+                     * buffer's channels may be copies of one mono voice */
+            recomp_audio_scale_stereo_centre(channels, recomp_audio_has_centre(g_out_channels),
+                                             recomp_audio_back_folds(g_out_channels),
+                                             g_centre_fold_all, out->levels);
     } else {
         memset(out, 0, sizeof *out);
         out->ratio = 1.0f;
@@ -596,6 +602,7 @@ static void *open_device_thread(void *arg)
         g_out_channels = spec.channels >= 1 && spec.channels <= (int)RECOMP_FOLD_MAX_CHANNELS
                        ? (uint32_t)spec.channels : 2u;
         recomp_audio_fold_matrix(g_out_channels, g_fold);
+        g_centre_fold_all = recomp_audio_centre_fold_all();
         fprintf(stderr, "[audio-output] initialized backend=sdl3_%s master_gain=%.6f "
                 "device=%d Hz %d ch, %d-frame buffer\n", SDL_GetCurrentAudioDriver(),
                 (double)gain, spec.freq, spec.channels, frames);
