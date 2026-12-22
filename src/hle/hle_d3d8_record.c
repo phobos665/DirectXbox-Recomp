@@ -296,6 +296,14 @@ static void rec_light_enable(DWORD index, BOOL enable)
     chunk(D3D8CAP_LIGHT_ENABLE, &c, sizeof c, NULL, 0, NULL, 0);
 }
 
+/* A capture's start-of-frame lights, one each (d3d8_ForEachLight). */
+static void cap_light_each(DWORD index, const D3DLIGHT8 *light, BOOL enabled, void *ctx)
+{
+    (void)ctx;
+    rec_light(index, light);
+    rec_light_enable(index, enabled);
+}
+
 static void rec_scissors(UINT count, BOOL exclusive, const D3DRECT *rect)
 {
     D3D8CapScissors c;
@@ -569,12 +577,9 @@ static void capture_snapshot(IDirect3DDevice8 *dev)
     /* Lights and the material: a title sets them once for a scene, long
      * before the frame a capture starts on. */
     rec_material(d3d8_GetMaterial());
-    for (i = 0; i < (int)d3d8_GetNumLights(); i++) {
-        const D3DLIGHT8 *l = d3d8_GetLight((DWORD)i);
-        if (l)
-            rec_light((DWORD)i, l);
-        rec_light_enable((DWORD)i, d3d8_GetLightEnable((DWORD)i));
-    }
+    /* Only the lights the title has used: its indices can run into the
+     * thousands, most never set. */
+    d3d8_ForEachLight(cap_light_each, NULL);
     dev->lpVtbl->GetViewport(dev, &vp);
     rec_viewport(&vp);
     {
@@ -1146,6 +1151,12 @@ HRESULT host_SetLight(IDirect3DDevice8 *dev, DWORD index, const D3DLIGHT8 *light
         hle_d3d8_defer_op(op_light, &p, sizeof p);
         return S_OK;
     }
+    {   /* Recorded only once the device has taken it: a light it refused
+         * (past the index limit, out of memory) is in no list either. */
+        HRESULT hr = dev->lpVtbl->SetLight(dev, index, light);
+        if (FAILED(hr))
+            return hr;
+    }
     if (hle_d3d8_interp_rec) {
         dq_light p;
         p.index = index;
@@ -1154,7 +1165,7 @@ HRESULT host_SetLight(IDirect3DDevice8 *dev, DWORD index, const D3DLIGHT8 *light
     }
     if (g_cap)
         rec_light(index, light);
-    return dev->lpVtbl->SetLight(dev, index, light);
+    return S_OK;
 }
 
 typedef struct { DWORD index; BOOL enable; } dq_light_enable;
@@ -1174,6 +1185,11 @@ HRESULT host_LightEnable(IDirect3DDevice8 *dev, DWORD index, BOOL enable)
         hle_d3d8_defer_op(op_light_enable, &p, sizeof p);
         return S_OK;
     }
+    {   /* As SetLight: recorded only once the device has taken it. */
+        HRESULT hr = dev->lpVtbl->LightEnable(dev, index, enable);
+        if (FAILED(hr))
+            return hr;
+    }
     if (hle_d3d8_interp_rec) {
         dq_light_enable p;
         p.index = index;
@@ -1182,7 +1198,38 @@ HRESULT host_LightEnable(IDirect3DDevice8 *dev, DWORD index, BOOL enable)
     }
     if (g_cap)
         rec_light_enable(index, enable);
-    return dev->lpVtbl->LightEnable(dev, index, enable);
+    return S_OK;
+}
+
+/* Every light forgotten, definitions and enables (the frame-start
+ * snapshot, before it sets again the ones the frame began with), so a light
+ * the frame first used later is neither defined nor on when its list is
+ * drawn again. A capture sees the lights that were on switched off. */
+/* Frame interpolation's start-of-frame lights, one each. */
+static void interp_light_each(DWORD index, const D3DLIGHT8 *light, BOOL enabled, void *ctx)
+{
+    dq_light p;
+    (void)ctx;
+    p.index = index;
+    p.light = *light;
+    hle_d3d8_interp_op(op_light, &p, sizeof p);
+    if (enabled) {
+        dq_light_enable e;
+        e.index = index;
+        e.enable = TRUE;
+        hle_d3d8_interp_op(op_light_enable, &e, sizeof e);
+    }
+}
+
+static void rec_light_off(DWORD index)
+{
+    rec_light_enable(index, FALSE);
+}
+
+static void op_lights_reset(const void *arg)
+{
+    (void)arg;
+    d3d8_ResetLights(g_cap ? rec_light_off : NULL);
 }
 
 typedef struct { UINT count; BOOL exclusive; } dq_scissors;
@@ -2057,19 +2104,12 @@ void hle_d3d8_interp_snapshot(void)
         }
     }
     hle_d3d8_interp_op(op_material, d3d8_GetMaterial(), sizeof(D3DMATERIAL8));
-    for (i = 0; i < (int)d3d8_GetNumLights(); i++) {
-        const D3DLIGHT8 *l = d3d8_GetLight((DWORD)i);
-        dq_light_enable e;
-        if (l) {
-            dq_light p;
-            p.index = (DWORD)i;
-            p.light = *l;
-            hle_d3d8_interp_op(op_light, &p, sizeof p);
-        }
-        e.index = (DWORD)i;
-        e.enable = d3d8_GetLightEnable((DWORD)i);
-        hle_d3d8_interp_op(op_light_enable, &e, sizeof e);
-    }
+    /* Every light the title has used (not every index below the highest:
+     * most are never set), enabled or not, after forgetting every light the
+     * device holds when the list is drawn again -- one the frame first sets
+     * or enables later is in no op here. */
+    hle_d3d8_interp_op(op_lights_reset, NULL, 0);
+    d3d8_ForEachLight(interp_light_each, NULL);
     dev->lpVtbl->GetViewport(dev, &vp);
     hle_d3d8_interp_op(op_viewport, &vp, sizeof vp);
     {

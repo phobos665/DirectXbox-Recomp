@@ -33,7 +33,31 @@
 #define MAX_TEXTURE_STAGES   4
 #define MAX_TSS_STATES       32
 #define MAX_TRANSFORMS       512
-#define MAX_LIGHTS           8
+/* Light indices, not lights at once: D3D8 lets a title use any index and
+ * only limits how many are enabled together (8, which d3d8_shaders.c packs).
+ * At 8 slots every SetLight and LightEnable above index 7 was dropped.
+ * Sid Meier's Pirates! lights its rooms with lights 39-43, so its characters
+ * there were lit by nothing and drew as black silhouettes.
+ *
+ * Nor is there a fixed number of indices: the XDK grows its light array to
+ * the highest index set, and Gamebryo gives a light a new index every time
+ * one is added to the scene (Pirates!: a cannon's muzzle flash each shot, a
+ * room's lights each visit), so the indices only climb over a session. A
+ * table of 256 dropped every light past it, and after enough cannon fire
+ * every character was drawn black. Lights are kept in pages of
+ * LIGHT_PAGE_SIZE, made as an index in them is first used, up to
+ * LIGHT_INDEX_LIMIT indices (RECOMP_D3D8_LIGHT_INDICES sets a lower limit;
+ * 256 is the old table). The enabled ones are also kept in a list of their
+ * own, so a draw does not walk every index. */
+#define LIGHT_PAGE_SIZE      256u
+#define LIGHT_INDEX_LIMIT    65536u
+#define LIGHT_PAGES          (LIGHT_INDEX_LIMIT / LIGHT_PAGE_SIZE)
+
+typedef struct {
+    D3DLIGHT8 light[LIGHT_PAGE_SIZE];
+    BOOL      enable[LIGHT_PAGE_SIZE];
+    BOOL      used[LIGHT_PAGE_SIZE];     /* set or enabled once: a light to keep */
+} D3D8LightPage;
 
 typedef struct D3D8DeviceState {
 
@@ -71,8 +95,10 @@ typedef struct D3D8DeviceState {
     D3DMATRIX               transforms[MAX_TRANSFORMS];
     D3DVIEWPORT8            viewport;
     D3DMATERIAL8            material;
-    D3DLIGHT8               lights[MAX_LIGHTS];
-    BOOL                    light_enable[MAX_LIGHTS];
+    D3D8LightPage          *light_pages[LIGHT_PAGES];   /* made on first use */
+    DWORD                   light_count;     /* highest index used, plus one */
+    DWORD                  *lights_on;       /* the enabled indices, ascending */
+    DWORD                   lights_on_count, lights_on_cap;
 
     /* Current shader/FVF */
     DWORD                   vertex_shader;
@@ -739,12 +765,254 @@ const D3DMATRIX     *d3d8_GetTransform(D3DTRANSFORMSTATETYPE type) {
     return ((DWORD)type < MAX_TRANSFORMS) ? &g_device_state.transforms[(DWORD)type] : NULL;
 }
 
+/* Lights are set by guest threads (directly, outside deferred frames) while
+ * the render thread reads them for a draw or a snapshot, and the enabled
+ * list moves when it grows: every change holds g_light_lock exclusively and
+ * every read outside this file holds it shared, copying what it needs out
+ * (d3d8_CopyEnabledLights, d3d8_ForEachLight) rather than keeping a pointer. Not
+ * re-entered: the helpers below the public functions take no lock. */
+static SRWLOCK g_light_lock = SRWLOCK_INIT;
+
+/* The page holding index, or NULL when none has been made for it. */
+static D3D8LightPage *light_page(DWORD index)
+{
+    return index < LIGHT_INDEX_LIMIT ? g_device_state.light_pages[index / LIGHT_PAGE_SIZE] : NULL;
+}
+
+/* NULL for an index the title has never set nor enabled. Unlocked: for a
+ * caller on the thread that sets the lights; others use d3d8_CopyLight. */
 const D3DLIGHT8     *d3d8_GetLight(DWORD index) {
-    return (index < MAX_LIGHTS) ? &g_device_state.lights[index] : NULL;
+    D3D8LightPage *p = light_page(index);
+    return (p && p->used[index % LIGHT_PAGE_SIZE]) ? &p->light[index % LIGHT_PAGE_SIZE] : NULL;
+}
+
+/* A copy of light index in *out: FALSE (and *out untouched) for an index
+ * the title has never set nor enabled. */
+BOOL                 d3d8_CopyLight(DWORD index, D3DLIGHT8 *out) {
+    D3D8LightPage *p;
+    BOOL ok = FALSE;
+    AcquireSRWLockShared(&g_light_lock);
+    p = light_page(index);
+    if (p && p->used[index % LIGHT_PAGE_SIZE]) {
+        *out = p->light[index % LIGHT_PAGE_SIZE];
+        ok = TRUE;
+    }
+    ReleaseSRWLockShared(&g_light_lock);
+    return ok;
 }
 
 BOOL                 d3d8_GetLightEnable(DWORD index) {
-    return (index < MAX_LIGHTS) ? g_device_state.light_enable[index] : FALSE;
+    D3D8LightPage *p;
+    BOOL on;
+    AcquireSRWLockShared(&g_light_lock);
+    p = light_page(index);
+    on = p ? p->enable[index % LIGHT_PAGE_SIZE] : FALSE;
+    ReleaseSRWLockShared(&g_light_lock);
+    return on;
+}
+
+/* The definitions of the first max enabled lights, lowest index first,
+ * copied together (one state, never half of a change): what a draw is lit
+ * by. Returns how many. */
+UINT                 d3d8_CopyEnabledLights(D3DLIGHT8 *out, UINT max) {
+    const D3D8DeviceState *s = &g_device_state;
+    UINT n = 0, i;
+    AcquireSRWLockShared(&g_light_lock);
+    for (i = 0; i < s->lights_on_count && n < max; i++) {
+        D3D8LightPage *p = light_page(s->lights_on[i]);
+        if (p && p->used[s->lights_on[i] % LIGHT_PAGE_SIZE])
+            out[n++] = p->light[s->lights_on[i] % LIGHT_PAGE_SIZE];
+    }
+    ReleaseSRWLockShared(&g_light_lock);
+    return n;
+}
+
+static BOOL next_light_locked(DWORD *index);
+
+/* fn for every light the title has used, ascending, with its definition
+ * and whether it is on, all under one hold of the lock (a snapshot of one
+ * state). fn must not call the light accessors. */
+void                 d3d8_ForEachLight(void (*fn)(DWORD index, const D3DLIGHT8 *light,
+                                                  BOOL enabled, void *ctx), void *ctx) {
+    DWORD i;
+    AcquireSRWLockShared(&g_light_lock);
+    for (i = 0; next_light_locked(&i); i++) {
+        D3D8LightPage *p = g_device_state.light_pages[i / LIGHT_PAGE_SIZE];
+        fn(i, &p->light[i % LIGHT_PAGE_SIZE], p->enable[i % LIGHT_PAGE_SIZE], ctx);
+    }
+    ReleaseSRWLockShared(&g_light_lock);
+}
+
+/* As d3d8_NextLight, with g_light_lock held. */
+static BOOL next_light_locked(DWORD *index)
+{
+    DWORD i = *index;
+    while (i < g_device_state.light_count) {
+        D3D8LightPage *p = g_device_state.light_pages[i / LIGHT_PAGE_SIZE];
+        if (!p) {
+            i = (i / LIGHT_PAGE_SIZE + 1) * LIGHT_PAGE_SIZE;
+            continue;
+        }
+        if (p->used[i % LIGHT_PAGE_SIZE]) {
+            *index = i;
+            return TRUE;
+        }
+        i++;
+    }
+    return FALSE;
+}
+
+/* The first light the title has set or enabled at *index or above: TRUE
+ * and its index in *index, or FALSE when there is none. */
+BOOL                 d3d8_NextLight(DWORD *index) {
+    BOOL found;
+    AcquireSRWLockShared(&g_light_lock);
+    found = next_light_locked(index);
+    ReleaseSRWLockShared(&g_light_lock);
+    return found;
+}
+
+/* How many indices a light may have: RECOMP_D3D8_LIGHT_INDICES (a whole
+ * number from 8 to LIGHT_INDEX_LIMIT), else LIGHT_INDEX_LIMIT. */
+static DWORD light_index_limit(void)
+{
+    static DWORD limit;
+    if (!limit) {
+        const char *v = getenv("RECOMP_D3D8_LIGHT_INDICES");
+        DWORD n = LIGHT_INDEX_LIMIT;
+        if (v && *v) {
+            /* Digits only (strtoul would take a sign), at most six. */
+            size_t len = strlen(v);
+            unsigned long u = 0;
+            if (len <= 6 && strspn(v, "0123456789") == len)
+                u = strtoul(v, NULL, 10);
+            if (u >= 8 && u <= LIGHT_INDEX_LIMIT)
+                n = (DWORD)u;
+            else
+                fprintf(stderr, "[D3D8] RECOMP_D3D8_LIGHT_INDICES=%s is not 8..%u: ignored\n",
+                        v, LIGHT_INDEX_LIMIT);
+        }
+        if (n != LIGHT_INDEX_LIMIT)
+            fprintf(stderr, "[D3D8] light indices limited to %lu (RECOMP_D3D8_LIGHT_INDICES)\n",
+                    (unsigned long)n);
+        limit = n;
+    }
+    return limit;
+}
+
+/* The page for index, made if need be: NULL past the limit or out of
+ * memory, said once each. */
+static D3D8LightPage *light_page_make(DWORD index)
+{
+    D3D8DeviceState *s = &g_device_state;
+    D3D8LightPage *p;
+    if (index >= light_index_limit()) {
+        static int said;
+        if (!said) {
+            said = 1;
+            fprintf(stderr, "[D3D8] light index %lu is past the limit of %lu: its lights are dropped\n",
+                    (unsigned long)index, (unsigned long)light_index_limit());
+        }
+        return NULL;
+    }
+    p = s->light_pages[index / LIGHT_PAGE_SIZE];
+    if (!p) {
+        p = (D3D8LightPage *)calloc(1, sizeof *p);
+        if (!p) {
+            static int said;
+            if (!said) {
+                said = 1;
+                fprintf(stderr, "[D3D8] out of memory for light %lu: dropped\n", (unsigned long)index);
+            }
+            return NULL;
+        }
+        s->light_pages[index / LIGHT_PAGE_SIZE] = p;
+        if (index >= 256u && (index / LIGHT_PAGE_SIZE & (index / LIGHT_PAGE_SIZE - 1)) == 0)
+            fprintf(stderr, "[D3D8] lights now reach index %lu\n", (unsigned long)index);
+    }
+    return p;
+}
+
+/* Marks index used in page p. */
+static void light_use(D3D8LightPage *p, DWORD index)
+{
+    p->used[index % LIGHT_PAGE_SIZE] = TRUE;
+    if (index >= g_device_state.light_count)
+        g_device_state.light_count = index + 1;
+}
+
+/* Adds index to (on) or takes it from the enabled list: FALSE when the
+ * list could not grow. */
+static BOOL lights_on_update(DWORD index, BOOL on)
+{
+    D3D8DeviceState *s = &g_device_state;
+    DWORD i = 0;
+    if (s->lights_on_count && s->lights_on[s->lights_on_count - 1] < index)
+        i = s->lights_on_count;           /* past the last: the common case */
+    else
+        while (i < s->lights_on_count && s->lights_on[i] < index)
+            i++;
+    if (on) {
+        if (i < s->lights_on_count && s->lights_on[i] == index)
+            return TRUE;
+        if (s->lights_on_count == s->lights_on_cap) {
+            DWORD cap = s->lights_on_cap ? s->lights_on_cap * 2 : 16;
+            DWORD *p = (DWORD *)realloc(s->lights_on, (size_t)cap * sizeof *p);
+            if (!p)
+                return FALSE;
+            s->lights_on = p;
+            s->lights_on_cap = cap;
+        }
+        memmove(s->lights_on + i + 1, s->lights_on + i,
+                (size_t)(s->lights_on_count - i) * sizeof *s->lights_on);
+        s->lights_on[i] = index;
+        s->lights_on_count++;
+    } else if (i < s->lights_on_count && s->lights_on[i] == index) {
+        memmove(s->lights_on + i, s->lights_on + i + 1,
+                (size_t)(s->lights_on_count - i - 1) * sizeof *s->lights_on);
+        s->lights_on_count--;
+    }
+    return TRUE;
+}
+
+/* Every light the title has used made unused again (data, enable), the
+ * pages kept: frame interpolation's start-of-frame snapshot, which then
+ * sets and enables the lights as they were. off, if not NULL, is called
+ * first for each light that was on (a capture records it switched off);
+ * it runs under the light lock, so it must not call the functions above. */
+void d3d8_ResetLights(void (*off)(DWORD index))
+{
+    D3D8DeviceState *s = &g_device_state;
+    DWORD i;
+    AcquireSRWLockExclusive(&g_light_lock);
+    if (off)
+        for (i = 0; i < s->lights_on_count; i++)
+            off(s->lights_on[i]);
+    for (i = 0; next_light_locked(&i); i++) {
+        D3D8LightPage *p = s->light_pages[i / LIGHT_PAGE_SIZE];
+        memset(&p->light[i % LIGHT_PAGE_SIZE], 0, sizeof p->light[0]);
+        p->enable[i % LIGHT_PAGE_SIZE] = FALSE;
+        p->used[i % LIGHT_PAGE_SIZE] = FALSE;
+    }
+    s->lights_on_count = 0;
+    s->light_count = 0;
+    ReleaseSRWLockExclusive(&g_light_lock);
+}
+
+/* Frees every light (the device is going away). */
+static void lights_free(D3D8DeviceState *s)
+{
+    DWORD i;
+    AcquireSRWLockExclusive(&g_light_lock);
+    for (i = 0; i < LIGHT_PAGES; i++) {
+        free(s->light_pages[i]);
+        s->light_pages[i] = NULL;
+    }
+    free(s->lights_on);
+    s->lights_on = NULL;
+    s->lights_on_count = s->lights_on_cap = 0;
+    s->light_count = 0;
+    ReleaseSRWLockExclusive(&g_light_lock);
 }
 
 const D3DMATERIAL8  *d3d8_GetMaterial(void) {
@@ -756,7 +1024,7 @@ DWORD                d3d8_GetCurrentFVF(void) {
 }
 
 UINT                 d3d8_GetNumLights(void) {
-    return MAX_LIGHTS;
+    return g_device_state.light_count;
 }
 
 /* ================================================================
@@ -981,6 +1249,7 @@ static ULONG __stdcall dev_Release(IDirect3DDevice8 *self)
 
         /* Cleanup D3D11 resources */
         D3D8DeviceState *s = &g_device_state;
+        lights_free(s);
         if (g_cur_rt) { IDirect3DSurface8_Release(&g_cur_rt->iface); g_cur_rt = NULL; }
         if (g_cur_ds) { IDirect3DSurface8_Release(&g_cur_ds->iface); g_cur_ds = NULL; }
         if (g_auto_ds) { IDirect3DSurface8_Release(&g_auto_ds->iface); g_auto_ds = NULL; }
@@ -2807,22 +3076,54 @@ static HRESULT __stdcall dev_GetMaterial(IDirect3DDevice8 *self, D3DMATERIAL8 *p
 static HRESULT __stdcall dev_SetLight(IDirect3DDevice8 *self, DWORD Index, const D3DLIGHT8 *pLight)
 {
     (void)self;
-    if (Index < MAX_LIGHTS && pLight) g_device_state.lights[Index] = *pLight;
-    return S_OK;
+    D3D8LightPage *p;
+    if (!pLight) return E_INVALIDARG;
+    AcquireSRWLockExclusive(&g_light_lock);
+    p = light_page_make(Index);
+    if (p) {
+        p->light[Index % LIGHT_PAGE_SIZE] = *pLight;
+        light_use(p, Index);
+    }
+    ReleaseSRWLockExclusive(&g_light_lock);
+    return p ? S_OK : E_OUTOFMEMORY;
 }
 
 static HRESULT __stdcall dev_GetLight(IDirect3DDevice8 *self, DWORD Index, D3DLIGHT8 *pLight)
 {
     (void)self;
-    if (Index < MAX_LIGHTS && pLight) *pLight = g_device_state.lights[Index];
+    if (!pLight || !d3d8_CopyLight(Index, pLight)) return E_INVALIDARG;
+    return S_OK;
+}
+
+static HRESULT light_enable_locked(DWORD Index, BOOL on)
+{
+    D3D8LightPage *p;
+    if (Index >= light_index_limit()) return light_page_make(Index) ? S_OK : E_OUTOFMEMORY;  /* says so once */
+    p = on ? light_page_make(Index) : light_page(Index);
+    if (!p) return on ? E_OUTOFMEMORY : S_OK;   /* off: never on, nothing to do */
+    if (p->enable[Index % LIGHT_PAGE_SIZE] != on) {
+        if (!lights_on_update(Index, on)) {
+            static int said;
+            if (!said) {
+                said = 1;
+                fprintf(stderr, "[D3D8] out of memory enabling light %lu\n", (unsigned long)Index);
+            }
+            return E_OUTOFMEMORY;
+        }
+        p->enable[Index % LIGHT_PAGE_SIZE] = on;
+    }
+    if (on) light_use(p, Index);
     return S_OK;
 }
 
 static HRESULT __stdcall dev_LightEnable(IDirect3DDevice8 *self, DWORD Index, BOOL Enable)
 {
+    HRESULT hr;
     (void)self;
-    if (Index < MAX_LIGHTS) g_device_state.light_enable[Index] = Enable;
-    return S_OK;
+    AcquireSRWLockExclusive(&g_light_lock);
+    hr = light_enable_locked(Index, Enable ? TRUE : FALSE);
+    ReleaseSRWLockExclusive(&g_light_lock);
+    return hr;
 }
 
 static HRESULT __stdcall dev_CreateVertexShader(IDirect3DDevice8 *self, const DWORD *pDeclaration, const DWORD *pFunction, DWORD *pHandle, DWORD Usage)
