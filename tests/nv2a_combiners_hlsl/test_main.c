@@ -21,11 +21,12 @@
  * or write V1R0_SUM or EF_PROD (final combiner only), registers 6 and 7 do
  * not exist, and a shadow-map stage has a texture. Each configuration is
  * built twice, without and with the alpha test (NV2ACombinerState.alpha_test,
- * the only variant that may contain a discard), and checked to contain a
- * discard exactly when the alpha test is on. Each is generated and compiled the way the
- * runtime compiles a combiner shader: D3DCompile ps_5_0 on Windows, DXC to
- * SPIR-V elsewhere (rhi_vulkan_dxc.cpp). Every failure prints its seed, so
- * it can be reproduced alone: nv2a_combiners_hlsl_test <seed>.
+ * the only variant that may contain a discard, besides one with a CLIPPLANE
+ * texture stage, which kills pixels itself), and checked to contain a discard
+ * exactly then. Each is generated and compiled the way the runtime compiles a
+ * combiner shader: D3DCompile ps_5_0 on Windows, DXC to SPIR-V elsewhere
+ * (rhi_vulkan_dxc.cpp). Every failure prints its seed, so it can be
+ * reproduced alone: nv2a_combiners_hlsl_test <seed>.
  *
  * Random configurations are not what titles write, and that is the point:
  * any legal one may be, and the generator must never emit invalid HLSL.
@@ -171,6 +172,7 @@ static void build(uint32_t seed, NV2ACombinerState *state)
         rs[D3DRS_PSTEXTUREMODES] = tm;
         rs[D3DRS_PSDOTMAPPING] = next() & 0xFFFu;
         rs[D3DRS_PSINPUTTEXTURE] = next() & 0x00FF0000u;
+        rs[D3DRS_PSCOMPAREMODE] = next() & 0xFFFFu;
         token = 1 + next() % 8;                     /* modes from the state */
     } else {
         /* The four sampler kinds, through the token. */
@@ -217,6 +219,18 @@ static int compile(const char *hlsl, int len, char *err, size_t err_len)
 #endif
 }
 
+/* Whether a texture stage is a CLIPPLANE (PS_TEXTUREMODES 0x05), which kills
+ * the pixels whose coordinates fail their test. */
+static int clips(const NV2ACombinerState *state)
+{
+    int i;
+
+    for (i = 0; i < NV2A_MAX_TEXTURES; i++)
+        if (state->xmode[i] == 0x05 && !state->shadow[i])
+            return 1;
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     static char hlsl[1 << 18];
@@ -243,11 +257,12 @@ int main(int argc, char **argv)
                 continue;
             }
             /* The point of the variant: no discard unless the alpha test
-             * is on, since a discard alone costs early depth. */
-            if ((strstr(hlsl, "discard") != NULL) != at) {
+             * is on or a stage is a clip plane, since a discard alone costs
+             * early depth. */
+            if ((strstr(hlsl, "discard") != NULL) != (at || clips(&state))) {
                 failures++;
                 printf("FAIL seed %u alpha test %d: the source %s a discard\n", seed, at,
-                       at ? "lacks" : "contains");
+                       at || clips(&state) ? "lacks" : "contains");
                 continue;
             }
             r = compile(hlsl, len, err, sizeof err);
