@@ -86,6 +86,7 @@ static void held_redraw(void);   /* with the overlay's switches, below */
 
 void hle_d3d8_push_constants_sync(void);   /* hle_d3d8_vertex.c */
 int  hle_d3d8_pb_walking(void);             /* hle_d3d8_vertex.c */
+void hle_d3d8_set_routed_arrays(int on);  /* hle_d3d8_state.c */
 void hle_d3d8_apply_pending_textures(void); /* hle_d3d8_texture.c */
 void hle_d3d8_apply_pending_constants(void); /* hle_d3d8_vertex.c */
 void hle_d3d8_push_skip(void);
@@ -1280,6 +1281,25 @@ uint32_t hle_d3d8_shadow_program_object(void)
 uint32_t hle_d3d8_shadow_fvf(void)
 {
     return g_shadow_vs_is_program ? 0u : g_shadow_vs;
+}
+
+/* The texture coordinate sets a draw's host vertex carries, one bit per set
+ * (hle_d3d8_state.c, routed_set): an FVF's first ntex; a fixed-function
+ * declaration's v9-v12 that it lists (ff_from_declaration fills a set it
+ * skips with zeros); all four under a vertex program, which reads its own
+ * registers whatever D3DTSS_TEXCOORDINDEX says. */
+uint32_t hle_d3d8_shadow_texcoord_sets(void)
+{
+    uint32_t sets = 0u, i;
+
+    if (!g_shadow_vs_is_program)
+        return (1u << ((g_shadow_vs >> 8) & 0xFu)) - 1u;
+    if (g_shadow_vs_kind != SHADER_DECLARATION)
+        return 0xFu;
+    for (i = 0; i < 4u; i++)
+        if (HLE_MEM32((g_shadow_vs & ~1u) + 20u + (9u + i) * 16u + 8u) > 0x02u)
+            sets |= 1u << i;
+    return sets;
 }
 
 /* The stream a buffer draw takes its vertices from under the program
@@ -4493,7 +4513,9 @@ static void inline_draw(void)
             o += tsize[t] * 4u;
         }
     }
+    hle_d3d8_set_routed_arrays(1);   /* read from v9-v12: already routed */
     hle_d3d8_shadow_draw(g_inline_xpt, n, buf, stride, 0);
+    hle_d3d8_set_routed_arrays(0);
     free(buf);
     g_inline_drawn++;
 }
@@ -4867,7 +4889,9 @@ static void push_replay(uint32_t start, uint32_t end)
                 if (!stride || (n * 4u) % stride) {
                     g_push_nostride++;
                 } else {
+                    hle_d3d8_set_routed_arrays(1);   /* inline: attribute order */
                     hle_d3d8_shadow_draw(prim, n * 4u / stride, data, stride, 0);
+                    hle_d3d8_set_routed_arrays(0);
                     g_push_draws++;
                 }
                 prim = 0;

@@ -216,6 +216,7 @@ static uint8_t *push_gather(uint32_t first, uint32_t vertices, uint32_t *stride)
 }
 
 uint32_t hle_d3d8_shadow_fvf(void);      /* hle_d3d8.c */
+void hle_d3d8_set_routed_arrays(int on); /* hle_d3d8_state.c */
 
 /* A pushed draw under a fixed-function FVF: the arrays laid out as that FVF
  * lays a vertex out (position and blend weights, normal, point size, diffuse,
@@ -827,7 +828,9 @@ static void w_group_end(void)
         if (gathered && rebased) {
             for (i = 0; i < g_w_nidx; i++)
                 rebased[i] = (uint16_t)(g_w_idx[i] - lo);
+            hle_d3d8_set_routed_arrays(1);
             hle_d3d8_shadow_draw_indexed(g_w_prim, g_w_nidx, rebased, gathered, stride, 0);
+            hle_d3d8_set_routed_arrays(0);
             g_w_draws++;
         } else {
             g_w_failed++;
@@ -860,7 +863,9 @@ static void w_group_end(void)
                                     g_w_ninl * 4u / packed, &stride);
         g_gather_inline = NULL;
         if (gathered) {
+            hle_d3d8_set_routed_arrays(1);
             hle_d3d8_shadow_draw(g_w_prim, g_w_ninl * 4u / packed, gathered, stride, 0);
+            hle_d3d8_set_routed_arrays(0);
             free(gathered);
             g_w_draws++;
         } else {
@@ -1457,7 +1462,9 @@ HLE_EXPORT(D3DDevice_DrawVertices)
         uint32_t stride;
         uint8_t *gathered = push_gather(start, count, &stride);
         if (gathered) {
+            hle_d3d8_set_routed_arrays(1);
             hle_d3d8_shadow_draw(xpt, count, gathered, stride, 0);
+            hle_d3d8_set_routed_arrays(0);
             free(gathered);
             g_push_draws++;
         } else {
@@ -1547,7 +1554,9 @@ HLE_EXPORT(D3DDevice_DrawIndexedVertices)
             if (gathered) {
                 for (i = 0; i < count; i++)
                     rebased[i] = (uint16_t)(idx[i] - lo);
+                hle_d3d8_set_routed_arrays(1);
                 hle_d3d8_shadow_draw_indexed(xpt, count, rebased, gathered, stride, 0);
+                hle_d3d8_set_routed_arrays(0);
                 g_push_draws++;
             } else {
                 g_push_failed++;

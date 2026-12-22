@@ -1155,6 +1155,10 @@ static void ff_vs_prepare_draw(DWORD fvf)
             }
             cb->texcoord_index[i] = ts ? ts[D3DTSS_TEXCOORDINDEX] : (UINT)i;
         }
+        /* Each stage reads the set its D3DTSS_TEXCOORDINDEX names. A draw
+         * whose arrays the XDK has already routed by that index (a push
+         * buffer the title runs) gets each stage's own set from the HLE
+         * (hle_d3d8_shadow_apply_states), not a second routing here. */
 
         rhi_buffer_unmap(g_vs_cb);
     }
