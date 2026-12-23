@@ -30,6 +30,17 @@ A title project says which registers are which with
 Without it nothing but the projection is blended, which is right for no
 title's moving objects: find the registers first (below).
 
+A title that draws in world space, with view and projection multiplied
+together in one register run, calls `xbox_D3D8SetInterpWorldSpace(
+view_projection, affine_first, affine_count, affine_rows, jump)` instead. The
+affine matrices (a world matrix, a skinned mesh's bones) can take 3 registers
+each, and `jump` is how far the camera or a matrix can move in one frame, in
+the title's units, before it is a cut: the matrices hold world positions, so
+"half its distance" says nothing about them. The five-second report's "the
+camera moved up to N units in a frame" is what to choose it from. Tony Hawk's
+Pro Skater 2X calls it with `(117, 96, 6, 3, 400)`: its camera moves 50 units
+a frame at most behind a skater at full speed.
+
 Best with variable refresh (`vrr`, fullscreen), where each frame is shown the
 moment it is presented. Windowed, the compositor shows the newest frame at
 each refresh of the display, which is still smoother than 60 but uneven.
@@ -84,6 +95,11 @@ menus) are N's to the pixel and do not shimmer. A matrix that turned more than
 45 degrees, or moved by more than half its distance, in one frame is a cut,
 and drawn as N has it.
 
+A view-projection is blended term by term too, which is a camera moving in a
+straight line and turning a little off its arc: over 3 degrees in a frame, out
+by 0.03% in size, and the same for every draw, so nothing comes apart. A camera
+that turned over 45 degrees or moved past the title's `jump` is a cut.
+
 **Held frames.** A frame is not interpolated, and the display keeps N-1 until
 N as at 60, when it has no 3D, when less than 60% of its 3D primitives
 matched, when more than half were cut, when a movie went over it, while a
@@ -123,6 +139,13 @@ Live, 2x, D3D11, the same walk (five-second windows):
 Vulkan submits more slowly than D3D11 (its own frames take about 1.5 ms
 longer): at 2x the redraw is 1.3-3.4 ms and pacing is as good; at 3x most
 slots fit and some are late, and are skipped.
+
+## Results: Tony Hawk's Pro Skater 2X, the Hangar
+
+2x, D3D11, widescreen, five-second windows of play: 294-300 in-between frames
+shown for each 300, 82-89% of 3D primitives matched, a redraw 0.4-0.5 ms on
+average, the game at 60.0 throughout. What is not matched is drawn as the newest
+frame has it.
 
 ## Diagnostics
 
