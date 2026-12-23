@@ -261,6 +261,16 @@ void xbox_GuestLockRestore(int held);
  * during the call. */
 int  xbox_GuestLockDropForKernel(int may_block, uint32_t ordinal);
 void xbox_GuestLockRestoreForKernel(int held);
+/* May this thread keep the lock across a kernel call known not to block?
+ * Only when it is a guest thread that holds it and nobody is waiting, so that
+ * letting go would have let nobody in. */
+int  xbox_GuestLockUncontended(void);
+/* Start this thread's quantum over, as dropping and retaking the lock does. */
+void xbox_GuestLockNewQuantum(void);
+/* At the end of a call that kept the lock, nobody having waited at its start:
+ * drop and restore it as the call would have, so that a thread that has begun
+ * to wait since, perhaps readied by the call, gets in on the same terms. */
+void xbox_GuestLockLetIn(int may_block, uint32_t ordinal);
 /* Sleep ms from guest context (a title override's wait loop) without holding
  * the guest lock: Drop, leave lifted code, Sleep, Restore, enter -- a
  * blocking point, as a blocking kernel call is, so the highest-priority

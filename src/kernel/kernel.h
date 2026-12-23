@@ -684,6 +684,9 @@ void xbox_SetCrtLockTable(uint32_t table_va, uint32_t count);
 VOID    __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection);
 VOID    __stdcall xbox_RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION CriticalSection);
 BOOLEAN __stdcall xbox_RtlTryEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection);
+/* Enter (leave = 0) or Leave (1) without ever blocking, for a caller that
+ * keeps the guest lock: 1 when done, 0 to take the usual way. */
+int xbox_RtlCriticalSectionQuick(PRTL_CRITICAL_SECTION CriticalSection, int leave);
 VOID    __stdcall xbox_RtlInitializeCriticalSection(PRTL_CRITICAL_SECTION CriticalSection);
 
 ULONG   __stdcall xbox_RtlNtStatusToDosError(NTSTATUS Status);
