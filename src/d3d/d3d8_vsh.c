@@ -181,14 +181,14 @@ int d3d8_vsh_bound_projection_is_ortho(void)
 static uint64_t g_emit_const_read[3], g_bound_const_read[3];
 static int      g_emit_const_indexed, g_bound_const_indexed;
 
-uint32_t d3d8_vsh_bound_reads(int first, int count)
+uint32_t d3d8_vsh_bound_reads(int first, int count, int rows)
 {
     uint32_t mask = 0;
     int g, r;
 
-    for (g = 0; g * 4 < count && g < 32; g++) {
+    for (g = 0; g * rows < count && g < 32; g++) {
         int hit = g_bound_const_indexed;
-        for (r = first + g * 4; !hit && r < first + g * 4 + 4; r++)
+        for (r = first + g * rows; !hit && r < first + g * rows + rows; r++)
             if (r >= 0 && r < NV2A_VS_MAX_CONSTANTS &&
                 (g_bound_const_read[r >> 6] >> (r & 63)) & 1)
                 hit = 1;
@@ -1788,13 +1788,34 @@ int d3d8_vsh_is_projection_reg(int reg)
  * (xbox_D3D8SetInterpRegisters), under what the settings say. */
 static int g_interp_title_said;
 static int g_interp_title_proj = -1, g_interp_title_first = -1, g_interp_title_count;
+static int g_interp_title_rows = 4, g_interp_title_world;
+static float g_interp_title_jump;
 
 void xbox_D3D8SetInterpRegisters(int projection, int affine_first, int affine_count)
 {
     g_interp_title_proj = projection;
     g_interp_title_first = affine_first;
     g_interp_title_count = affine_count;
+    g_interp_title_rows = 4;
+    g_interp_title_world = 0;
+    g_interp_title_jump = 0.0f;
     g_interp_title_said = 1;
+}
+
+void xbox_D3D8SetInterpWorldSpace(int view_projection, int affine_first,
+                                  int affine_count, int affine_rows, float jump)
+{
+    xbox_D3D8SetInterpRegisters(view_projection, affine_first, affine_count);
+    g_interp_title_rows = affine_rows == 3 ? 3 : 4;
+    g_interp_title_world = 1;
+    g_interp_title_jump = jump;
+}
+
+int d3d8_vsh_interp_world_space(int *affine_rows, float *jump)
+{
+    *affine_rows = g_interp_title_rows;
+    *jump = g_interp_title_jump;
+    return g_interp_title_world;
 }
 
 void d3d8_vsh_interp_registers(int *projection, int *affine_first, int *affine_count)
@@ -1827,13 +1848,14 @@ void d3d8_vsh_interp_registers(int *projection, int *affine_first, int *affine_c
     }
     if (proj < 0 || proj + 4 > NV2A_VS_MAX_CONSTANTS)
         proj = -1;
-    if (first < 0 || count < 4 || first + count > NV2A_VS_MAX_CONSTANTS) {
+    if (first < 0 || count < g_interp_title_rows ||
+        first + count > NV2A_VS_MAX_CONSTANTS) {
         first = -1;
         count = 0;
     }
     *projection = proj;
     *affine_first = first;
-    *affine_count = count & ~3;
+    *affine_count = count - count % g_interp_title_rows;
 }
 
 void d3d8_vsh_set_constant(int start_reg, const float *data, int count)

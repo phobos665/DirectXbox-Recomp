@@ -1395,6 +1395,16 @@ void xbox_D3D8InterpEnd(void);
    register and nothing is taken for affine. */
 void xbox_D3D8SetInterpRegisters(int projection, int affine_first, int affine_count);
 
+/* The same for a title that draws in world space: `view_projection` is the
+   first of 4 registers holding view and projection multiplied together, which
+   is the whole camera, and the affine matrices (world matrices, bones) take
+   `affine_rows` registers each, 3 when their (0,0,0,1) row is left out.
+   `jump` is how far, in the title's own units, the camera or a matrix can move
+   in one frame and still be motion; further is a cut, drawn as it is.
+   interp_projection and interp_affine still say which registers. */
+void xbox_D3D8SetInterpWorldSpace(int view_projection, int affine_first,
+                                  int affine_count, int affine_rows, float jump);
+
 /**
  * Present frame and pump window messages.
  * Called from recompiled game code (replaces RW driver Present path).
