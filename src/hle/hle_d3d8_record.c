@@ -966,9 +966,13 @@ static void draw_key(HleInterpDrawKey *k, DWORD type, UINT prims, UINT stride,
         k->tex[s] = g_bound_tex[s];
     k->target = g_target_lost ? NULL : g_target_texture;
     /* Read after the draw: the program's verdict is made when it is bound
-     * for it. A fixed-function draw is not blended. */
+     * for it. A fixed-function draw (an FVF with XYZ, not XYZRHW) goes through
+     * the transforms, which only a title in world space has blended. */
     k->uses_proj = d3d8_vsh_is_programmable(g_bound_vs) &&
                    d3d8_vsh_bound_uses_projection();
+    k->ff = !d3d8_vsh_is_programmable(g_bound_vs) &&
+            (g_bound_vs & D3DFVF_POSITION_MASK) != D3DFVF_XYZRHW &&
+            (g_bound_vs & D3DFVF_POSITION_MASK) != 0;
 }
 
 /* ------------------------------------------------------------ device calls */

@@ -112,6 +112,8 @@ static int      g_push_active;
 static unsigned long g_push_draws, g_push_failed;
 
 uint32_t hle_d3d8_shadow_program_object(void);   /* hle_d3d8.c */
+void hle_d3d8_shadow_decl_attr(uint32_t i, uint32_t *stream, uint32_t *offset,
+                               uint32_t *format);          /* hle_d3d8.c */
 static int guest_readable(uint32_t va, uint64_t bytes);
 
 void hle_d3d8_push_arrays_off(void)
@@ -300,15 +302,17 @@ static uint8_t *push_gather_from(const uint32_t off[16], const uint32_t fmt[16],
     if (!object || !vertices || !guest_readable(object, 20u + 16u * 16u))
         return NULL;
     for (i = 0; i < 16u; i++) {
-        uint32_t attr = object + 20u + i * 16u, format = HLE_MEM32(attr + 8u);
+        uint32_t stream, offset, format;
         UINT size;
+
+        hle_d3d8_shadow_decl_attr(i, &stream, &offset, &format);
 
         if (format <= 0x02u)
             continue;
         if (!(size = vsdt_bytes(format)))
             return NULL;
-        if (HLE_MEM32(attr + 4u) + size > extent)
-            extent = HLE_MEM32(attr + 4u) + size;
+        if (offset + size > extent)
+            extent = offset + size;
     }
     if (!extent || extent > 256u)
         return NULL;
@@ -326,11 +330,11 @@ static uint8_t *push_gather_from(const uint32_t off[16], const uint32_t fmt[16],
     if (!out)
         return NULL;
     for (i = 0; i < 16u; i++) {
-        uint32_t attr = object + 20u + i * 16u, format = HLE_MEM32(attr + 8u);
-        uint32_t offset = HLE_MEM32(attr + 4u), pushed = fmt[i];
+        uint32_t stream, offset, format, pushed = fmt[i];
         uint32_t pstride = pushed >> 8, va = (off[i] & 0x7FFFFFFFu) | CONTIG_BASE;
         UINT size, psize;
 
+        hle_d3d8_shadow_decl_attr(i, &stream, &offset, &format);
         if (format <= 0x02u || !(known & (1u << i)) || (pushed & 0xFFu) <= 0x02u)
             continue;
         size = vsdt_bytes(format);
