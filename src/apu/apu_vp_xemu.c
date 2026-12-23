@@ -66,7 +66,7 @@ static const struct {
 static void set_notify_status(MCPXAPUState *d, uint32_t v, int notifier,
                               int status)
 {
-    hwaddr notify_offset = d->regs[NV_PAPU_FENADDR];
+    hwaddr notify_offset = d->regs[NV_PAPU_FENADDR] | APU_PHYS_WINDOW; /* xboxrecomp */
     notify_offset += 16 * (MCPX_HW_NOTIFIER_BASE_OFFSET +
                            v * MCPX_HW_NOTIFIER_COUNT + notifier);
     notify_offset += 15; // Final byte is status, same for all notifiers
@@ -133,7 +133,8 @@ static float attenuate(uint16_t vol)
 static uint32_t voice_get_mask(MCPXAPUState *d, uint16_t voice_handle,
                                hwaddr offset, uint32_t mask)
 {
-    hwaddr voice = d->regs[NV_PAPU_VPVADDR] + voice_handle * NV_PAVS_SIZE;
+    hwaddr voice = (d->regs[NV_PAPU_VPVADDR] | APU_PHYS_WINDOW) /* xboxrecomp */
+                    + voice_handle * NV_PAVS_SIZE;
     return (ldl_le_phys(&address_space_memory, voice + offset) & mask) >>
            ctz32(mask);
 }
@@ -141,7 +142,7 @@ static uint32_t voice_get_mask(MCPXAPUState *d, uint16_t voice_handle,
 static void voice_set_mask(MCPXAPUState *d, uint16_t voice_handle,
                            hwaddr offset, uint32_t mask, uint32_t val)
 {
-    hwaddr voice = d->regs[NV_PAPU_VPVADDR]
+    hwaddr voice = (d->regs[NV_PAPU_VPVADDR] | APU_PHYS_WINDOW) /* xboxrecomp */
                     + voice_handle * NV_PAVS_SIZE;
     uint32_t v = ldl_le_phys(&address_space_memory, voice + offset) & ~mask;
     stl_le_phys(&address_space_memory, voice + offset,
@@ -194,6 +195,31 @@ static void set_hrir_coeff_tar(MCPXAPUState *d, int channel, int coeff_idx,
     d->vp.hrtf.entries[entry].hrir[channel][coeff_idx] = int8_to_float(value);
 }
 
+/* xboxrecomp: which storage each scatter-gather entry's page is in, as
+ * MmGetPhysicalAddress last said when DirectSound wrote the entry; a later
+ * answer for the same physical page is about something else (apu_shim.h). An
+ * entry that no longer holds the address noted is looked up as before. */
+#define SGE_NOTES 0x4000
+static struct { uint32_t addr; bool low, set; } g_sge_notes[SGE_NOTES];
+
+static void sge_note_source(uint32_t handle, uint32_t addr)
+{
+    if (handle < SGE_NOTES) {
+        g_sge_notes[handle].addr = addr;
+        g_sge_notes[handle].low =
+            xbox_PhysToGuest(addr & 0x03FFFFFF) == (addr & 0x03FFFFFF);
+        g_sge_notes[handle].set = true;
+    }
+}
+
+static hwaddr sge_source(uint32_t handle, uint32_t addr)
+{
+    if (handle >= SGE_NOTES || !g_sge_notes[handle].set ||
+        g_sge_notes[handle].addr != addr)
+        return 0;
+    return g_sge_notes[handle].low ? APU_PHYS_LOW : APU_PHYS_WINDOW;
+}
+
 static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
 {
     unsigned int slot;
@@ -207,12 +233,8 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
      * stands still from the trap until the ISR has read them. Here methods
      * run as the title writes them, from another host thread than the ISR's,
      * so the next one replaced the voice's handle: Tony Hawk's Pro Skater 2X
-     * looked up voice 0x51CF as its first movie ended and faulted. Nor does a
-     * second idle voice of the same frame replace the first; its turn comes
-     * once the ISR has let the front end go, as it is still in its list. */
-    if (method == SE2FE_IDLE_VOICE &&
-        (d->regs[NV_PAPU_FECTL] & NV_PAPU_FECTL_FEMETHMODE)
-            != NV_PAPU_FECTL_FEMETHMODE_TRAPPED) {
+     * looked up voice 0x51CF as its first movie ended and faulted. */
+    if (method == SE2FE_IDLE_VOICE) {
         d->regs[NV_PAPU_FEDECMETH] = method;
         d->regs[NV_PAPU_FEDECPARAM] = argument;
     }
@@ -489,7 +511,11 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         // FIXME: NV_PAPU_VPSGEADDR is probably bad, as outbuf SGE use the same
         // handle range (or that is also wrong)
         hwaddr sge_address =
-            d->regs[NV_PAPU_VPSGEADDR] + d->vp.inbuf_sge_handle * 8;
+            (d->regs[NV_PAPU_VPSGEADDR] | APU_PHYS_WINDOW) /* xboxrecomp */
+            + d->vp.inbuf_sge_handle * 8;
+        sge_note_source(d->vp.inbuf_sge_handle,
+                        argument &
+                            NV1BA0_PIO_SET_CURRENT_INBUF_SGE_OFFSET_PARAMETER);
         stl_le_phys(&address_space_memory, sge_address,
                     argument &
                         NV1BA0_PIO_SET_CURRENT_INBUF_SGE_OFFSET_PARAMETER);
@@ -525,7 +551,8 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         // NV_PAPU_GPFADDR   GP outbufs
         // But how does it know which outbuf is being written?!
         hwaddr sge_address =
-            d->regs[NV_PAPU_VPSGEADDR] + d->vp.outbuf_sge_handle * 8;
+            (d->regs[NV_PAPU_VPSGEADDR] | APU_PHYS_WINDOW) /* xboxrecomp */
+            + d->vp.outbuf_sge_handle * 8;
         stl_le_phys(&address_space_memory, sge_address,
                     argument &
                         NV1BA0_PIO_SET_CURRENT_OUTBUF_SGE_OFFSET_PARAMETER);
@@ -574,7 +601,7 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         // FIXME: Entries are 64b, assuming they are stored
         // like this <[offset,length],...>
         assert((method & 0x3) == 0);
-        hwaddr addr = d->regs[NV_PAPU_VPSSLADDR]
+        hwaddr addr = (d->regs[NV_PAPU_VPSSLADDR] | APU_PHYS_WINDOW)
                       + (d->vp.ssl_base_page * 8)
                       + (method - NV1BA0_PIO_SET_SSL_SEGMENT_OFFSET);
         stl_le_phys(&address_space_memory, addr, argument);
@@ -608,6 +635,8 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
             d->regs[NV_PAPU_FECTL] &= ~NV_PAPU_FECTL_FETRAPREASON;
             d->regs[NV_PAPU_FECTL] |= NV_PAPU_FECTL_FETRAPREASON_REQUESTED;
             DPRINTF("idle voice %d\n", argument);
+            /* xboxrecomp: latched here, once per trap; see update_irq() */
+            qatomic_or(&d->regs[NV_PAPU_ISTS], NV_PAPU_ISTS_FETINTSTS);
             d->set_irq = true;
         } else {
             assert(!"SE2FE_IDLE_VOICE called but NV_PAPU_FETFORCE1_SE2FE_IDLE_VOICE not enabled");
@@ -714,11 +743,13 @@ static hwaddr get_data_ptr(hwaddr sge_base, unsigned int max_sge, uint32_t addr)
     unsigned int entry = addr / TARGET_PAGE_SIZE;
     assert(entry <= max_sge);
     uint32_t prd_address =
-        ldl_le_phys(&address_space_memory, sge_base + entry * 4 * 2);
+        ldl_le_phys(&address_space_memory,
+                    (sge_base | APU_PHYS_WINDOW) + entry * 4 * 2); /* xboxrecomp */
     // uint32_t prd_control =
     //     ldl_le_phys(&address_space_memory, sge_base + entry * 4 * 2 + 4);
     DPRINTF("Addr: 0x%08X, control: 0x%08X\n", prd_address, prd_control);
-    return prd_address + addr % TARGET_PAGE_SIZE;
+    return (prd_address + addr % TARGET_PAGE_SIZE) |
+           sge_source(entry, prd_address); /* xboxrecomp */
 }
 
 static float voice_step_envelope(MCPXAPUState *d, uint16_t v, uint32_t reg_0,
@@ -999,7 +1030,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
             return -1;
         }
 
-        hwaddr addr = d->regs[NV_PAPU_VPSSLADDR] + page * 8;
+        hwaddr addr = (d->regs[NV_PAPU_VPSSLADDR] | APU_PHYS_WINDOW) + page * 8;
         segment_offset = ldl_le_phys(&address_space_memory, addr);
         segment_length = ldl_le_phys(&address_space_memory, addr + 4);
         assert(segment_offset != 0);
@@ -1852,8 +1883,48 @@ static void voice_work_finalize(MCPXAPUState *d)
     vwd->workers = NULL;
 }
 
+/* xboxrecomp: RECOMP_APU_TRACE's list of voices, for a title that waits on a
+ * sound: is the voice in a list, active, and does its position move? */
+void mcpx_apu_vp_trace_voices(MCPXAPUState *d)
+{
+    fprintf(stderr, "  [APUVP] FECTL %08X frame %u voices:", d->regs[NV_PAPU_FECTL],
+            (unsigned)d->ep_frame_div);
+    for (int list = 0; list < 3; list++) {
+        uint32_t v = d->regs[voice_list_regs[list].top] & 0xFFFF;
+        for (int i = 0; v != 0xFFFF && i < 24; i++) {
+            fprintf(stderr, " %d/%u state %08X fmt %08X cbo %X lbo %X ebo %X pitch %04X;", list, v,
+                    voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE, 0xFFFFFFFF),
+                    voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT, 0xFFFFFFFF),
+                    voice_get_mask(d, v, NV_PAVS_VOICE_PAR_OFFSET, 0xFFFFFF),
+                    voice_get_mask(d, v, NV_PAVS_VOICE_CUR_PSH_SAMPLE, 0xFFFFFF),
+                    voice_get_mask(d, v, NV_PAVS_VOICE_PAR_NEXT, 0xFFFFFF),
+                    voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK, 0xFFFF0000));
+            v = voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK, 0xFFFF);
+        }
+    }
+    fprintf(stderr, "\n");
+}
+
 void mcpx_apu_vp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
 {
+    /* xboxrecomp: the idle voices of this frame, in list order. One of them is
+     * reported per frame, the next one after the last reported, round and
+     * round: the hardware's front end takes them in turn, each trap waiting
+     * for the ISR. Taking the same one every frame starves the others, and
+     * DirectSound ignores the report for all but the last voice of a buffer
+     * that uses several: Tony Hawk's Pro Skater 2X then waited for ever for its
+     * second movie's sound to stop.
+     *
+     * Nothing is reported while the front end is trapped or halted, as seen
+     * before the lists are walked: the ISR takes a voice out of its list and
+     * only then lets the front end go, so a voice found before that and
+     * reported after it would be one DirectSound no longer has. */
+    bool fe_running = (qatomic_read(&d->regs[NV_PAPU_FECTL]) &
+                       NV_PAPU_FECTL_FEMETHMODE) == 0;
+    static uint16_t last_idle = 0xFFFF;
+    uint16_t idle[3 * MCPX_HW_MAX_VOICES];
+    int num_idle = 0;
+
     memset(d->vp.sample_buf, 0, sizeof(d->vp.sample_buf));
 
     /* Process all voices, mixing each into the affected MIXBINs */
@@ -1878,12 +1949,23 @@ void mcpx_apu_vp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_P
                                NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
             if (!voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
                                 NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE)) {
-                fe_method(d, SE2FE_IDLE_VOICE, v);
+                idle[num_idle++] = v;
             } else {
                 voice_work_enqueue(d, v, list);
             }
             d->regs[current] = d->regs[next];
         }
+    }
+    if (num_idle && fe_running) {
+        int pick = 0;
+        for (int i = 0; i < num_idle; i++) {
+            if (idle[i] == last_idle) {
+                pick = (i + 1) % num_idle;
+                break;
+            }
+        }
+        last_idle = idle[pick];
+        fe_method(d, SE2FE_IDLE_VOICE, last_idle);
     }
     voice_work_dispatch(d, mixbins);
 
