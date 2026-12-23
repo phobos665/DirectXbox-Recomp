@@ -78,9 +78,13 @@ void mcpx_debug_end_frame(void)
 
 static void update_irq(MCPXAPUState *d)
 {
-    if (d->regs[NV_PAPU_FECTL] & NV_PAPU_FECTL_FEMETHMODE_TRAPPED) {
-        qatomic_or(&d->regs[NV_PAPU_ISTS], NV_PAPU_ISTS_FETINTSTS);
-    }
+    /* xboxrecomp: FETINTSTS is set where the front end traps (SE2FE_IDLE_VOICE
+     * in apu_vp_xemu.c), once per trap. Setting it here for as long as FECTL
+     * said trapped or halted raised the interrupt again behind the ISR's own
+     * acknowledge, which comes before it lets the front end go. DirectSound
+     * leaves the trap reason in FECTL, so the second ISR handled the same voice
+     * again, by then freed: Tony Hawk's Pro Skater 2X faulted on it as its
+     * second movie reused the voice. */
     if ((d->regs[NV_PAPU_IEN] & NV_PAPU_ISTS_GINTSTS) &&
         ((d->regs[NV_PAPU_ISTS] & ~NV_PAPU_ISTS_GINTSTS) &
          d->regs[NV_PAPU_IEN])) {
@@ -108,6 +112,8 @@ static void update_irq(MCPXAPUState *d)
  * calling update_irq(); the level is GINTSTS. Registered with the kernel by
  * the host program (xbox_SetApuInterruptSource), so neither library links
  * against the other. */
+static int apu_tracing(void);
+
 int mcpx_apu_irq_pending(void)
 {
     MCPXAPUState *d = g_state;
@@ -115,6 +121,14 @@ int mcpx_apu_irq_pending(void)
     if (!d)
         return 0;
     update_irq(d);
+    if (apu_tracing()) {         /* the timer thread: ticks whatever the title does */
+        static int64_t last;
+        int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+        if (now - last >= 2000) {
+            last = now;
+            mcpx_apu_vp_trace_voices(d);
+        }
+    }
     return (qatomic_read(&d->regs[NV_PAPU_ISTS]) & NV_PAPU_ISTS_GINTSTS) != 0;
 }
 
@@ -123,7 +137,8 @@ int mcpx_apu_irq_pending(void)
  *
  * Front-end methods as the voice processor runs them, and the writes
  * DirectSound answers interrupts with (ISTS acknowledgements, FECTL taking
- * the front end out of a trap). The first 400 of each are printed; every
+ * the front end out of a trap). The first 400 of each are printed (the voice
+ * select and lock only counted); every
  * five seconds a count of each method seen.
  * ============================================================ */
 
@@ -155,7 +170,17 @@ void apu_trace_method(uint32_t method, uint32_t arg)
             break;
         }
     }
-    if (g_trace_lines++ < 400)
+    /* Not the voice select and lock around each position poll (0x2F8, 0x2FC):
+     * a title that polls would spend the lines before anything happened. */
+    if (method >= 0x120 && method <= 0x140 || method == 0x8000) {
+        /* A voice going on or off, and idle-voice traps (0x8000): their own
+         * budget, with the lists as they stand. */
+        static unsigned n;
+        if (n++ < 400)
+            fprintf(stderr, "  [APUFE] voice method 0x%04X arg %08X (tops %X %X %X, FECTL %08X)\n",
+                    method, arg, g_state->regs[NV_PAPU_TVL2D], g_state->regs[NV_PAPU_TVL3D],
+                    g_state->regs[NV_PAPU_TVLMP], g_state->regs[NV_PAPU_FECTL]);
+    } else if (method != 0x2F8 && method != 0x2FC && g_trace_lines++ < 400)
         fprintf(stderr, "  [APUFE] method 0x%04X arg %08X\n", method, arg);
     now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
     if (now - g_trace_last_ms >= 5000) {
