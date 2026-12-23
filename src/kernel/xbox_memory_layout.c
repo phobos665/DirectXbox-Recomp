@@ -516,6 +516,30 @@ int xbox_Nv2aMirrorCounter(uint32_t device_ptr_va,
  * so the thread can tell a quiet spell from a busy one (nv2a_ack_wait). */
 static LONG g_ack_activity;
 
+/* A handshake about to start (xbox_NV2A_AckNudge): wakes the ack thread from
+ * its idle wait and has it yield between passes for 100 us, instead of
+ * sleeping while the guest spins on the bit. */
+static volatile LONG g_ack_nudged;
+static HANDLE g_ack_nudge_event;
+
+/* Called by a replacement just before the XDK sets a busy bit and spins on it
+ * (CDevice_KickOff's PFB flush, hle_d3d8_vertex.c). Without it the first kick
+ * after a quiet spell waited out the idle wait -- up to 500 us on Windows --
+ * and Medal of Honor: Frontline, whose kicks come more than a millisecond
+ * apart, spent 12.7% of its main thread in that spin in a level. */
+void xbox_NV2A_AckNudge(void)
+{
+    static int on = -1;
+
+    if (on < 0)
+        on = xbox_EnvSwitch("RECOMP_NV2A_ACK_NUDGE", 1);
+    if (!on)
+        return;
+    InterlockedExchange(&g_ack_nudged, 1);
+    if (g_ack_nudge_event)
+        SetEvent(g_ack_nudge_event);
+}
+
 static void counter_mirrors_tick(void)
 {
     for (int i = 0; i < g_counter_mirror_count; i++) {
@@ -1166,11 +1190,21 @@ int xbox_GuestLockOn(void)
     return g_guest_lock_on;
 }
 
+/* Set when the lock is let go while a host thread waits for it
+ * (xbox_GuestLockEnterTimed). NULL: that thread polls, as it always did. */
+static HANDLE s_gl_host_wake;
+
 void xbox_GuestLockInit(void)
 {
     if (g_guest_cs_ready)
         return;
     InitializeCriticalSection(&g_guest_cs);
+#ifdef _WIN32
+    /* Not on POSIX: the compat layer's timed event wait is on the wall clock,
+     * which can be set back under it, and its Sleep(1) has no 15 ms tick. */
+    if (xbox_EnvSwitch("RECOMP_GUEST_LOCK_HOST_WAKE", 1))
+        s_gl_host_wake = CreateEventW(NULL, FALSE, FALSE, NULL);   /* auto-reset */
+#endif
     g_guest_cs_ready = 1;
     if (xbox_GuestLockOn()) {
         fprintf(stderr, "  Guest lock: on -- one guest thread runs lifted "
@@ -1785,6 +1819,20 @@ static void guest_took(void)
     g_guest_since_ns = host_time_ns();
 }
 
+/* Let go of the lock (one level; callers count g_guest_depth down first), and
+ * once it is free wake a host thread waiting for it. A guest thread
+ * stands aside for a waiting host thread however long that takes
+ * (guest_outranked), so while the host thread slept its 1 ms between two
+ * looks the lock was free and nobody ran: in Pirates!, sailing, two such
+ * waits a vblank cost the main thread a third of its frame. */
+static void guest_cs_release(void)
+{
+    LeaveCriticalSection(&g_guest_cs);
+    if (s_gl_host_wake && g_guest_depth <= 0 &&
+        s_gl_waiting_at[GL_PRIO_HOST - GL_PRIO_MIN] > 0)
+        SetEvent(s_gl_host_wake);
+}
+
 /* Blocking acquire for a guest thread, counted as a waiter while it waits.
  * keep_turn: coming back from a kernel call that does not reschedule, so a
  * higher-priority waiter gets the lock at this thread's next back edge, not
@@ -1807,7 +1855,7 @@ static void guest_cs_enter_ex(int keep_turn)
             if (guest_reserved_against_me()) {
                 /* Another guest thread is in a kernel call that does not
                  * reschedule: give the lock back and wait for it. */
-                LeaveCriticalSection(&g_guest_cs);
+                guest_cs_release();
                 if (!waiting) {
                     guest_wait_begin(prio);
                     waiting = 1;
@@ -1818,7 +1866,7 @@ static void guest_cs_enter_ex(int keep_turn)
                 continue;
             }
             if (!keep_turn && g_guest_thread && guest_outranked(prio, since)) {
-                LeaveCriticalSection(&g_guest_cs);
+                guest_cs_release();
                 if (!waiting) {
                     guest_wait_begin(prio);
                     waiting = 1;
@@ -1878,7 +1926,7 @@ void xbox_GuestLockLeave(void)
     if (!xbox_GuestLockOn() || !g_guest_cs_ready || g_guest_depth <= 0)
         return;
     g_guest_depth--;
-    LeaveCriticalSection(&g_guest_cs);
+    guest_cs_release();
 }
 
 /* Release every level this thread holds, so it cannot block while holding
@@ -1892,7 +1940,7 @@ int xbox_GuestLockDrop(void)
         g_guest_takes_at_drop = g_guest_takes;
     while (g_guest_depth > 0) {
         g_guest_depth--;
-        LeaveCriticalSection(&g_guest_cs);
+        guest_cs_release();
         held++;
     }
     return held;
@@ -1927,8 +1975,15 @@ int xbox_GuestLockEnterTimed(DWORD ms)
     deadline = GetTickCount64() + ms;
     for (spins = 0; GetTickCount64() < deadline; ) {
         /* Yield at first, then sleep: a vblank thread waiting out a busy
-         * guest thread should not burn a core for the whole bound. */
-        Sleep(++spins < 50 ? 0 : 1);
+         * guest thread should not burn a core for the whole bound. The
+         * thread that lets go wakes it (guest_cs_release); the 1 ms is for
+         * the wake it missed. */
+        if (++spins < 50)
+            Sleep(0);
+        else if (s_gl_host_wake)
+            WaitForSingleObject(s_gl_host_wake, 1);
+        else
+            Sleep(1);
         if (TryEnterCriticalSection(&g_guest_cs)) {
             int64_t now = host_time_ns(), w = now - t0, max;
             guest_wait_end(GL_PRIO_HOST);
@@ -2090,6 +2145,31 @@ void xbox_GuestLockRestoreForKernel(int held)
                                (LONG)GetCurrentThreadId());
     if (g_guest_takes == takes + 1)
         g_guest_since_ns = t_resv_since;    /* nobody else ran: same turn */
+}
+
+int xbox_GuestLockUncontended(void)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    int32_t waiters = __atomic_load_n(&g_guest_lock_waiters, __ATOMIC_ACQUIRE);
+#else
+    int32_t waiters = g_guest_lock_waiters;
+#endif
+
+    return xbox_GuestLockOn() && g_guest_cs_ready && g_guest_thread &&
+           g_guest_depth > 0 && waiters == 0 &&
+           !park_on() && !xbox_GuestConcurrencyOn();
+}
+
+void xbox_GuestLockNewQuantum(void)
+{
+    g_guest_since_ns = host_time_ns();
+}
+
+void xbox_GuestLockLetIn(int may_block, uint32_t ordinal)
+{
+    int held = xbox_GuestLockDropForKernel(may_block, ordinal);
+    t_resv_at = INT64_MIN;      /* every waiter there is began during the call */
+    xbox_GuestLockRestoreForKernel(held);
 }
 
 /* A host sleep from guest context -- a title override that waits on a flag
@@ -2696,7 +2776,7 @@ static void nv2a_ack_wait(void)
     static int        idle_us = -1, busy_us, stats;
     static host_timer *timer;
     static LONG       seen;
-    static LONGLONG   quiet_since, qpf;
+    static LONGLONG   quiet_since, qpf, nudge_until;
     static int        busy_quiet_passes, last_wait = ACK_YIELDED;
     static struct {
         int64_t  since_ns, cpu_ns;
@@ -2736,6 +2816,12 @@ static void nv2a_ack_wait(void)
         st.cpu_ns = ack_thread_cpu_ns();
     }
     QueryPerformanceCounter(&now);
+    /* A nudge: the bit is set microseconds from now, so yield for 100 us
+     * rather than count it as activity, which would yield for a whole
+     * millisecond after every kick (a core's worth for a title that kicks
+     * every couple of milliseconds). The change it then finds is activity. */
+    if (InterlockedExchange(&g_ack_nudged, 0))
+        nudge_until = now.QuadPart + qpf / 10000;
     if (g_ack_activity != seen) {
         seen = g_ack_activity;
         quiet_since = now.QuadPart;
@@ -2762,6 +2848,12 @@ static void nv2a_ack_wait(void)
             st.cpu_ns = cpu;
         }
     }
+    if (now.QuadPart < nudge_until) {
+        Sleep(0);
+        last_wait = ACK_YIELDED;
+        st.yields++;
+        return;
+    }
     if (now.QuadPart - quiet_since < qpf / 1000) {
         /* Busy: a waiter may be spinning on another core. */
         if (busy_us && ++busy_quiet_passes > ACK_BUSY_YIELDS
@@ -2781,7 +2873,9 @@ static void nv2a_ack_wait(void)
         st.yields++;
         return;
     }
-    if (host_timer_wait_us_coarse(timer, idle_us, 50) == HOST_WAIT_NOT_ARMED)
+    if ((g_ack_nudge_event
+             ? host_timer_wait_us_or_event(timer, idle_us, g_ack_nudge_event, 50)
+             : host_timer_wait_us_coarse(timer, idle_us, 50)) == HOST_WAIT_NOT_ARMED)
         Sleep(1);
     last_wait = ACK_SLEPT_IDLE;
     st.idle_sleeps++;
@@ -2940,10 +3034,11 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
          * which silently breaks every timeout that polls it: Halo's DHCP setup
          * waits on a tick deadline that never arrives and spins forever bringing
          * up XNet. A live clock is also just the truth -- KeTickCount ticks on
-         * hardware whether or not anyone is asleep. GetTickCount() shares the
-         * millisecond unit, so the rate matches. */
+         * hardware whether or not anyone is asleep. Milliseconds from the
+         * performance counter, not GetTickCount, whose 15.6 ms steps a title
+         * pacing on this clock waits out whole (xbox_TickCountMs). */
         *(volatile uint32_t *)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT)
-                               + g_memory_offset) = GetTickCount();
+                               + g_memory_offset) = xbox_TickCountMs();
 
         nv2a_ack_wait();
     }
@@ -2953,6 +3048,8 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
 static void xbox_Nv2aAckStart(void)
 {
     g_nv2a_ack_stop = 0;
+    if (!g_ack_nudge_event)
+        g_ack_nudge_event = CreateEventW(NULL, FALSE, FALSE, NULL);   /* auto-reset */
     g_nv2a_ack_thread = CreateThread(NULL, 0, nv2a_ack_thread,
                                      g_nv2a_memory, 0, NULL);
     if (g_nv2a_ack_thread) {

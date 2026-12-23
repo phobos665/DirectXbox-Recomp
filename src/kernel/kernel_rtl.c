@@ -207,6 +207,16 @@ typedef struct {
 
 static XBOX_CS_SLOT g_cs_table[XBOX_CS_TABLE_SIZE];
 
+/* A slot's key, set once its lock is made; and that read without the table's
+ * lock (xbox_RtlCriticalSectionQuick). */
+#if defined(__GNUC__) || defined(__clang__)
+#define CS_KEY_PUBLISH(s, k) __atomic_store_n(&(s)->key, (k), __ATOMIC_RELEASE)
+#define CS_KEY_PEEK(s)       __atomic_load_n(&(s)->key, __ATOMIC_ACQUIRE)
+#else                                   /* MSVC: volatile is enough on x86 */
+#define CS_KEY_PUBLISH(s, k) (*(volatile uintptr_t *)&(s)->key = (k))
+#define CS_KEY_PEEK(s)       (*(volatile uintptr_t *)&(s)->key)
+#endif
+
 /* The slot a shadow lock lives in, or NULL if it is not one of ours --
  * RECOMP_CS_MODE=single hands out a lock that belongs to no slot. */
 static XBOX_CS_SLOT* xbox_cs_slot_of(CRITICAL_SECTION* cs)
@@ -288,7 +298,7 @@ static CRITICAL_SECTION* xbox_cs_shadow(PRTL_CRITICAL_SECTION guest)
         if (slot->key == key) { found = &slot->cs; break; }
         if (slot->key == 0) {
             InitializeCriticalSection(&slot->cs);
-            slot->key = key;             /* published last: a shared reader
+            CS_KEY_PUBLISH(slot, key);   /* published last: a shared reader
                                           * that sees the key sees a live
                                           * lock behind it */
             found = &slot->cs;
@@ -548,6 +558,44 @@ BOOLEAN __stdcall xbox_RtlTryEnterCriticalSection(PRTL_CRITICAL_SECTION Critical
     crt_lock_trace("take", CriticalSection);
     xbox_cs_note_owner(cs);
     return TRUE;
+}
+
+int xbox_RtlCriticalSectionQuick(PRTL_CRITICAL_SECTION CriticalSection, int leave)
+{
+#if defined(_M_X64) || defined(__x86_64__)
+    /* The table without its lock, so the caller cannot be held up by a thread
+     * that has it. Entries are only ever added, and the key goes in after the
+     * lock behind it is made. */
+    uintptr_t key = (uintptr_t)CriticalSection;
+    XBOX_CS_SLOT* slot = NULL;
+    size_t home = (size_t)((key >> 4) % XBOX_CS_TABLE_SIZE), i;
+
+    /* RECOMP_CS_MODE=single puts nothing in the table, so it is missed. */
+    if (!key)
+        return 0;
+    for (i = 0; i < XBOX_CS_TABLE_SIZE; i++) {
+        XBOX_CS_SLOT* s = &g_cs_table[(home + i) % XBOX_CS_TABLE_SIZE];
+        uintptr_t k = CS_KEY_PEEK(s);
+        if (k == key) { slot = s; break; }
+        if (k == 0) break;
+    }
+    if (!slot)
+        return 0;
+    if (!leave) {
+        if (!TryEnterCriticalSection(&slot->cs))
+            return 0;
+        InterlockedIncrement(&g_cs_enters);
+        xbox_cs_note_owner(&slot->cs);
+    } else {
+        InterlockedIncrement(&g_cs_leaves);
+        xbox_cs_clear_owner(&slot->cs);
+        LeaveCriticalSection(&slot->cs);
+    }
+    return 1;
+#else
+    (void)CriticalSection; (void)leave;
+    return 0;
+#endif
 }
 
 VOID __stdcall xbox_RtlInitializeCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)

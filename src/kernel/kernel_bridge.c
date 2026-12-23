@@ -229,7 +229,7 @@ static void kernel_data_init(void)
 
     /* KeTickCount (ordinal 156) - initialized to current tick count.
      * A background thread in main.c updates this every ~1ms. */
-    BRIDGE_MEM32(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT) = GetTickCount();
+    BRIDGE_MEM32(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT) = xbox_TickCountMs();
 
     /* LaunchDataPage (ordinal 164).
      *
@@ -839,6 +839,8 @@ static void bridge_MmAllocateContiguousMemory(void)
      * hands the hardware. See xbox_ContiguousAlloc. */
     uint32_t xbox_va = xbox_ContiguousAlloc(size, 4096);
 
+    if (xbox_va)    /* MmAllocateContiguousMemory is the Ex call with PAGE_READWRITE */
+        xbox_ContiguousProtectNote(xbox_va, size, 0x04);
     if (KERNEL_LOG_ON_HALF()) {
         fprintf(stderr, "  [KERNEL] MmAllocateContiguousMemory: size=%u → Xbox VA 0x%08X\n",
                 size, xbox_va);
@@ -904,8 +906,6 @@ static void bridge_MmAllocateContiguousMemoryEx(void)
     uint32_t prot = STACK_ARG(4);
     uint32_t xbox_va;
 
-    (void)prot;
-
     /*
      * A caller that constrains the range to exactly one allocation's worth is
      * demanding a specific physical address, not expressing a preference.
@@ -925,6 +925,9 @@ static void bridge_MmAllocateContiguousMemoryEx(void)
         memset((void *)((uintptr_t)xbox_va + g_xbox_mem_offset), 0, size);
         /* And the arena must not hand these pages out again. */
         xbox_ContiguousPin(xbox_va, size);
+        /* What MmQueryAddressProtect answers for these pages: the host
+         * has no write-combine or no-cache bits to report them from. */
+        xbox_ContiguousProtectNote(xbox_va, size, prot);
 
         if (KERNEL_LOG_ON_HALF()) {
             fprintf(stderr, "  [KERNEL] MmAllocateContiguousMemoryEx: size=%u "
@@ -938,6 +941,8 @@ static void bridge_MmAllocateContiguousMemoryEx(void)
 
     if (align < 4096) align = 4096;
     xbox_va = xbox_ContiguousAlloc(size, align);
+    if (xbox_va)
+        xbox_ContiguousProtectNote(xbox_va, size, prot);
 
     if (KERNEL_LOG_ON_HALF()) {
         fprintf(stderr, "  [KERNEL] MmAllocateContiguousMemoryEx: size=%u align=%u → Xbox VA 0x%08X\n",
@@ -11556,6 +11561,42 @@ static void kpoll_check(const char *when, ULONG ordinal, uint32_t ret)
     }
 }
 
+/* RtlEnterCriticalSection on a free section, or RtlLeaveCriticalSection,
+ * while nobody waits for the guest lock: done without letting go of it.
+ *
+ * The lock is dropped around a kernel call so that a thread never blocks with
+ * it. Neither of these blocks (a section that is taken goes the long way
+ * round), and with no waiter the drop lets nobody in, so it was only its own
+ * cost -- and they are nine kernel calls in ten in some titles (Pirates! at
+ * sea: 150,000 pairs a second). A thread that begins to wait meanwhile is let
+ * in at the end. An enter still starts the thread's quantum over, as coming
+ * back from one did.
+ * RECOMP_GUEST_CS_FAST=0 switches it off. */
+static int s_cs_fast;                   /* bridge_cs_fast_init, at start */
+
+static void bridge_cs_fast_init(void)
+{
+    s_cs_fast = xbox_EnvSwitch("RECOMP_GUEST_CS_FAST", 1) &&
+                !getenv("RECOMP_CS_TRACE_CRT") && !xbox_FpsWaitProfileOn();
+}
+
+static int bridge_cs_fast(ULONG ordinal)
+{
+    if (!s_cs_fast || (ordinal != 277 && ordinal != 294))
+        return 0;
+    if (g_kpoll_n || !xbox_GuestLockUncontended())
+        return 0;
+    if (!xbox_RtlCriticalSectionQuick(
+            (PRTL_CRITICAL_SECTION)XBOX_TO_NATIVE(STACK_ARG(0)), ordinal == 294))
+        return 0;
+    if (!xbox_GuestLockUncontended())
+        xbox_GuestLockLetIn(bridge_may_block(ordinal), ordinal);
+    else if (ordinal == 277)
+        xbox_GuestLockNewQuantum();
+    g_eax = 0;
+    return 1;
+}
+
 static void kernel_thunk_dispatch(void)
 {
     int slot = g_kernel_dispatch_slot;
@@ -11681,7 +11722,9 @@ static void kernel_thunk_dispatch(void)
         }
     }
 
-    if (bridge) {
+    if (bridge && bridge_cs_fast(ordinal)) {
+        /* done */
+    } else if (bridge) {
         /* A bridge reads its arguments with STACK_ARG and leaves the cleanup
          * to the line below, so it should never move g_esp itself. The few
          * that run guest code -- an APC, a synchronize routine -- must come
@@ -11897,6 +11940,7 @@ void xbox_kernel_bridge_init(void)
 
     /* Initialize kernel data export values first */
     kernel_data_init();
+    bridge_cs_fast_init();
 
     for (i = 0; i < g_thunk_table_count; i++) {
         uint32_t va = g_thunk_table_base + i * 4;

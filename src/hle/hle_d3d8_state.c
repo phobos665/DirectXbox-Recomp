@@ -43,7 +43,7 @@
  *
  * Forwarded but not yet used by the host: SHADEMODE, DITHERENABLE,
  * NORMALIZENORMALS, RESULTARG, BUMPENVMAT*, MIPMAPLODBIAS,
- * MAXMIPLEVEL, BORDERCOLOR. Not forwarded: WRAP0-3, VERTEXBLEND, LOCALVIEWER, ZBIAS,
+ * MAXMIPLEVEL, BORDERCOLOR. Not forwarded: WRAP0-3, LOCALVIEWER, ZBIAS,
  * EDGEANTIALIAS, BLENDCOLOR, the back-face material and two-sided lighting
  * states, point sprite and multisample states, and the
  * texture stage states ADDRESSW, BUMPENVLSCALE/LOFFSET,
@@ -225,10 +225,60 @@ static int rs_slot(uint32_t state)
     return -1;
 }
 
+/* The simple render states (slots 57-81) as the push buffer has them at the
+ * point the walk has reached, for the draws the walk itself makes
+ * (hle_d3d8_vertex.c). A title's SetRenderState stores the array at call
+ * time and writes the method into the buffer; a draw the title pushed
+ * earlier, which the walk only reaches at the next replaced call, would
+ * otherwise be drawn with states set after it. Sid Meier's Pirates! ends
+ * each terrain pass by putting back blending, alpha test and depth write
+ * (SRCALPHA / INVSRCALPHA, z write on); drawn with those, the third pass
+ * painted its faded-out deep-water vertices over the sea as opaque black
+ * tiles in most frames, and the coast came out right only when a walk ran
+ * between the draw and the put-back. The array itself is left alone: an
+ * XDK build that is not LTCG writes its own transient changes with the same
+ * methods (hle_d3d8_vertex.c), which must not stay in it. */
+#define WALK_RS_SLOTS 82u
+static uint32_t g_walk_rs[WALK_RS_SLOTS];
+static uint8_t  g_walk_rs_set[WALK_RS_SLOTS];
+int hle_d3d8_pb_walking(void);               /* hle_d3d8_vertex.c */
+int xbox_EnvSwitch(const char *name, int default_on);   /* xbox_memory_layout.c */
+static int simple_state_slot(uint32_t method);
+
+static int walk_rs_on(void)
+{
+    static int on = -1;
+    if (on < 0)
+        on = xbox_EnvSwitch("RECOMP_HLE_D3D8_WALK_RS", 1);
+    return on;
+}
+
+/* A simple-state method the walk passed, in buffer order. */
+void hle_d3d8_walk_simple_seen(uint32_t method, uint32_t value)
+{
+    int slot = simple_state_slot(method);
+
+    if (slot >= 0 && (uint32_t)slot < WALK_RS_SLOTS) {
+        g_walk_rs[slot] = value;
+        g_walk_rs_set[slot] = 1;
+    }
+}
+
+/* The walk lost its place: what it holds is no longer the buffer's. */
+void hle_d3d8_walk_simple_reset(void)
+{
+    memset(g_walk_rs_set, 0, sizeof g_walk_rs_set);
+}
+
 static uint32_t guest_rs(uint32_t state)
 {
     int slot = rs_slot(state);
-    return slot < 0 ? 0u : HLE_MEM32(hle_var_D3D_g_RenderState + 4u * (uint32_t)slot);
+    if (slot < 0)
+        return 0u;
+    if ((uint32_t)slot < WALK_RS_SLOTS && g_walk_rs_set[slot] && hle_d3d8_pb_walking() &&
+        walk_rs_on())
+        return g_walk_rs[slot];
+    return HLE_MEM32(hle_var_D3D_g_RenderState + 4u * (uint32_t)slot);
 }
 
 /* A texture stage state's slot (4039+ numbering, as g_ts_map has them) in
@@ -388,7 +438,7 @@ static DWORD filter_to_host(uint32_t v)
 /* ------------------------------------------------------------------ apply */
 
 typedef enum {
-    AS_IS, CMP, BLEND, BLENDOP, STENCILOP, COLORWRITE, CULL, FILL, SHADE
+    AS_IS, CMP, BLEND, BLENDOP, STENCILOP, COLORWRITE, CULL, FILL, SHADE, VBLEND
 } rs_kind;
 
 static const struct {
@@ -437,6 +487,12 @@ static const struct {
     { 113, D3DRS_EMISSIVEMATERIALSOURCE, AS_IS },
     { 115, D3DRS_AMBIENT,          AS_IS },
     { 138, D3DRS_FOGCOLOR,         AS_IS },
+    /* Vertex blending: skinned characters weight each vertex between up to
+     * four world matrices. Unforwarded, the host drew every vertex with
+     * world matrix 0, and the parts of Sid Meier's Pirates!' characters
+     * bound to other bones (a head, a jaw) were left where the first bone
+     * put them, or out of sight. */
+    { 137, D3DRS_VERTEXBLEND,      VBLEND },
     { 139, D3DRS_FILLMODE,         FILL },
     { 142, D3DRS_NORMALIZENORMALS, AS_IS },
     { 143, D3DRS_ZENABLE,          AS_IS },
@@ -460,6 +516,14 @@ static DWORD rs_to_host(uint8_t kind, uint32_t v)
     case CULL:       return cull_to_host(v);
     case FILL:       return fill_to_host(v);
     case SHADE:      return shade_to_host(v);
+    case VBLEND:
+        /* The Xbox's D3DVBF_: n WEIGHTS = 2n-1 (n+1 matrices, the last
+         * weight implied), n WEIGHTS n MATRICES = 2n (every weight given).
+         * The host takes the matrix count less one, plus 0x100 when every
+         * weight is given (d3d8_shaders.c). */
+        if (!v || v > 6u)
+            return 0;
+        return (v & 1u) ? (v + 1u) / 2u : ((v / 2u - 1u) | 0x100u);
     }
     return v;
 }
@@ -539,7 +603,7 @@ static DWORD ts_to_host(uint8_t kind, uint32_t v)
  * which is what Burnout 2's road does.
  *
  * The two numberings run in different orders, hence the groups. Xbox
- * PSCOMPAREMODE (42) has no host state and is not forwarded;
+ * PSCOMPAREMODE (42) goes to the host's 255 (CLIPPLANE stages);
  * PSFINALCOMBINERCONSTANT0/1 (43, 44) go to the host's 198/199, which the
  * final combiner's C0 and C1 read. */
 static const struct { uint8_t xbox; uint8_t host; uint8_t count; } g_ps_map[] = {
@@ -553,6 +617,7 @@ static const struct { uint8_t xbox; uint8_t host; uint8_t count; } g_ps_map[] = 
     { 53, 234, 1 },      /* PSCOMBINERCOUNT                    */
     { 43, 198, 2 },      /* PSFINALCOMBINERCONSTANT0, 1        */
     { 55, 252, 2 },      /* PSDOTMAPPING, PSINPUTTEXTURE       */
+    { 42, 255, 1 },      /* PSCOMPAREMODE (CLIPPLANE stages)   */
 };
 
 /* PSTextureModes holds one mode per texture stage, 5 bits each over 4 stages
@@ -960,6 +1025,49 @@ static void forward_pixel_shader(IDirect3DDevice8 *dev)
     }
 }
 
+/* Set around the draws read back from the vertex arrays the XDK or the
+ * title wrote into the push buffer, whose texture coordinate sets are
+ * already routed by D3DTSS_TEXCOORDINDEX (hle_d3d8_shadow_apply_states). */
+static int g_routed_arrays;
+
+void hle_d3d8_set_routed_arrays(int on)
+{
+    g_routed_arrays = on;
+}
+
+uint32_t hle_d3d8_shadow_texcoord_sets(void);   /* hle_d3d8.c */
+
+/* The set a stage reads in a routed draw (g_routed_arrays) that names set
+ * `named`. Stage s's own attribute (v9 + s) holds that set, but the host
+ * vertex carries only the sets of the draw's layout
+ * (hle_d3d8_shadow_texcoord_sets): an FVF's v9 .. v9 + ntex - 1
+ * (push_gather_fvf, inline_draw), or the registers a fixed-function
+ * declaration lists (push_gather_from, drawn as its equivalent FVF by
+ * ff_from_declaration). A stage past them has no attribute in the vertex,
+ * and reading it gave zeros. Such a stage reads the attribute of an earlier
+ * stage that names the same set. Sid Meier's Pirates! draws its characters'
+ * heads (hair, beards, the governor's wig) from prebuilt push buffers with a
+ * reflection on stage 0 (index 0 or 1 with camera-space reflection) and the
+ * stages after it at set 0: the town's under a one-set FVF, the ballroom's
+ * dancers (the player's hair and face) under a two-set declaration (v9, v10)
+ * with stages 1-3 at set 0. Sent to sets 2 and 3 they took no coordinates
+ * and the hair was drawn as one smeared texel, in stripes. Under a vertex
+ * program every stage keeps its own. */
+static uint32_t routed_set(uint32_t base_all, int s, uint32_t named)
+{
+    uint32_t sets = hle_d3d8_shadow_texcoord_sets();
+    int j;
+
+    if (sets & (1u << s))
+        return (uint32_t)s;
+    for (j = 0; j < s; j++) {
+        uint32_t other = HLE_MEM32(base_all + (uint32_t)(j * STAGE_SIZE * 4) + 4 * ts_slot(28));
+        if ((sets & (1u << j)) && (other & 0xFFFFu) == (named & 0xFFFFu))
+            return (uint32_t)j;
+    }
+    return named < 4u && (sets & (1u << named)) ? named : (uint32_t)s;
+}
+
 void hle_d3d8_shadow_apply_states(IDirect3DDevice8 *dev)
 {
     size_t i;
@@ -981,19 +1089,42 @@ void hle_d3d8_shadow_apply_states(IDirect3DDevice8 *dev)
     }
 
     for (s = 0; s < STAGES; s++) {
-        uint32_t base = hle_var_D3D_g_DeferredTextureState + (uint32_t)(s * STAGE_SIZE * 4);
+        uint32_t base_all = hle_var_D3D_g_DeferredTextureState;
+        uint32_t base = base_all + (uint32_t)(s * STAGE_SIZE * 4);
 
         for (i = 0; i < sizeof g_ts_map / sizeof g_ts_map[0]; i++) {
             uint32_t x = g_ts_map[i].xbox;
             uint32_t v = HLE_MEM32(base + 4 * ts_slot(x));
             DWORD host_value;
 
+            /* D3DTSS_TEXCOORDINDEX is carried out by the XDK, not by the
+             * GPU: SetTextureState_TexCoordIndex points vertex attribute
+             * 9 + stage at the set the stage names, and the XDK writes the
+             * vertex arrays through that table. A draw read back from those
+             * arrays -- a push buffer the title runs, arrays it pushed
+             * itself, vertices written inline in attribute order
+             * (hle_d3d8_set_routed_arrays) -- already has each stage's set
+             * in its own attribute, and routed again here it took the other
+             * set. Sid Meier's Pirates! draws its rooms with the
+             * lightmap on stage 0 at set 1 and the stone or wood on stage 1
+             * at set 0, from vertex buffers (the tavern floor) and from
+             * prebuilt push buffers (walls, hearth, the tables behind the
+             * nation choice); taken the same way for both, one kind always
+             * read its lightmap with the tiled coordinates. A generation
+             * mode keeps its index: it reads no set. The cached value
+             * carries the draw's kind in bit 31. */
+            if (x == 28) {
+                if (g_routed_arrays && !(v & 0xFFFF0000u))
+                    v = routed_set(base_all, s, v);
+                v |= g_routed_arrays ? 0x80000000u : 0u;
+            }
+
             /* The host's SetTexture rewrites COLOROP whenever a texture is
              * bound or unbound, so the operations are set on every draw. */
             if (g_prev_valid && g_prev_tss[s][x] == v && g_ts_map[i].kind != TS_OP)
                 continue;
             g_prev_tss[s][x] = v;
-            host_value = ts_to_host(g_ts_map[i].kind, v);
+            host_value = ts_to_host(g_ts_map[i].kind, x == 28 ? (v & 0x7FFFFFFFu) : v);
             host_SetTextureStageState(dev, (DWORD)s,
                                       (D3DTEXTURESTAGESTATETYPE)g_ts_map[i].host,
                                       host_value);
@@ -1065,36 +1196,49 @@ HLE_ORIGINAL(D3DDevice_SetRenderState_Simple);
  * title has SetRenderState_Simple inlined -- Halo 2's LTCG build does, at
  * every use, so nothing replaced ever saw its depth, blend, colour-mask and
  * stencil changes, and its depth-only and stencil passes drew solid colour. */
+static const struct { uint16_t method; uint8_t state; } g_simple_map[] = {
+    { 0x0354, 57 },  /* ZFUNC              NV097_SET_DEPTH_FUNC */
+    { 0x033C, 58 },  /* ALPHAFUNC          NV097_SET_ALPHA_FUNC */
+    { 0x0304, 59 },  /* ALPHABLENDENABLE   NV097_SET_BLEND_ENABLE */
+    { 0x0300, 60 },  /* ALPHATESTENABLE    NV097_SET_ALPHA_TEST_ENABLE */
+    { 0x0340, 61 },  /* ALPHAREF           NV097_SET_ALPHA_REF */
+    { 0x0344, 62 },  /* SRCBLEND           NV097_SET_BLEND_FUNC_SFACTOR */
+    { 0x0348, 63 },  /* DESTBLEND          NV097_SET_BLEND_FUNC_DFACTOR */
+    { 0x035C, 64 },  /* ZWRITEENABLE       NV097_SET_DEPTH_MASK */
+    { 0x0310, 65 },  /* DITHERENABLE       NV097_SET_DITHER_ENABLE */
+    { 0x037C, 66 },  /* SHADEMODE          NV097_SET_SHADE_MODE */
+    { 0x0358, 67 },  /* COLORWRITEENABLE   NV097_SET_COLOR_MASK */
+    { 0x0374, 68 },  /* STENCILZFAIL       NV097_SET_STENCIL_OP_ZFAIL */
+    { 0x0378, 69 },  /* STENCILPASS        NV097_SET_STENCIL_OP_ZPASS */
+    { 0x0364, 70 },  /* STENCILFUNC        NV097_SET_STENCIL_FUNC */
+    { 0x0368, 71 },  /* STENCILREF         NV097_SET_STENCIL_FUNC_REF */
+    { 0x036C, 72 },  /* STENCILMASK        NV097_SET_STENCIL_FUNC_MASK */
+    { 0x0360, 73 },  /* STENCILWRITEMASK   NV097_SET_STENCIL_MASK */
+    { 0x0350, 74 },  /* BLENDOP            NV097_SET_BLEND_EQUATION */
+    { 0x034C, 75 },  /* BLENDCOLOR         NV097_SET_BLEND_COLOR */
+    { 0x09F8, 76 },  /* SWATHWIDTH         NV097_SET_SWATH_WIDTH */
+    { 0x0384, 77 },  /* POLYGONOFFSETZSLOPESCALE */
+    { 0x0388, 78 },  /* POLYGONOFFSETZOFFSET */
+    { 0x0330, 79 },  /* POINTOFFSETENABLE */
+    { 0x0334, 80 },  /* WIREFRAMEOFFSETENABLE */
+    { 0x0338, 81 },  /* SOLIDOFFSETENABLE */
+};
+
+/* The array slot a simple-state method stores, -1 for another method. */
+static int simple_state_slot(uint32_t method)
+{
+    size_t i;
+
+    method &= 0x1FFCu;
+    for (i = 0; i < sizeof g_simple_map / sizeof g_simple_map[0]; i++)
+        if (g_simple_map[i].method == method)
+            return g_simple_map[i].state;
+    return -1;
+}
+
 int hle_d3d8_state_store_simple(uint32_t method, uint32_t value)
 {
-    static const struct { uint16_t method; uint8_t state; } map[] = {
-        { 0x0354, 57 },  /* ZFUNC              NV097_SET_DEPTH_FUNC */
-        { 0x033C, 58 },  /* ALPHAFUNC          NV097_SET_ALPHA_FUNC */
-        { 0x0304, 59 },  /* ALPHABLENDENABLE   NV097_SET_BLEND_ENABLE */
-        { 0x0300, 60 },  /* ALPHATESTENABLE    NV097_SET_ALPHA_TEST_ENABLE */
-        { 0x0340, 61 },  /* ALPHAREF           NV097_SET_ALPHA_REF */
-        { 0x0344, 62 },  /* SRCBLEND           NV097_SET_BLEND_FUNC_SFACTOR */
-        { 0x0348, 63 },  /* DESTBLEND          NV097_SET_BLEND_FUNC_DFACTOR */
-        { 0x035C, 64 },  /* ZWRITEENABLE       NV097_SET_DEPTH_MASK */
-        { 0x0310, 65 },  /* DITHERENABLE       NV097_SET_DITHER_ENABLE */
-        { 0x037C, 66 },  /* SHADEMODE          NV097_SET_SHADE_MODE */
-        { 0x0358, 67 },  /* COLORWRITEENABLE   NV097_SET_COLOR_MASK */
-        { 0x0374, 68 },  /* STENCILZFAIL       NV097_SET_STENCIL_OP_ZFAIL */
-        { 0x0378, 69 },  /* STENCILPASS        NV097_SET_STENCIL_OP_ZPASS */
-        { 0x0364, 70 },  /* STENCILFUNC        NV097_SET_STENCIL_FUNC */
-        { 0x0368, 71 },  /* STENCILREF         NV097_SET_STENCIL_FUNC_REF */
-        { 0x036C, 72 },  /* STENCILMASK        NV097_SET_STENCIL_FUNC_MASK */
-        { 0x0360, 73 },  /* STENCILWRITEMASK   NV097_SET_STENCIL_MASK */
-        { 0x0350, 74 },  /* BLENDOP            NV097_SET_BLEND_EQUATION */
-        { 0x034C, 75 },  /* BLENDCOLOR         NV097_SET_BLEND_COLOR */
-        { 0x09F8, 76 },  /* SWATHWIDTH         NV097_SET_SWATH_WIDTH */
-        { 0x0384, 77 },  /* POLYGONOFFSETZSLOPESCALE */
-        { 0x0388, 78 },  /* POLYGONOFFSETZOFFSET */
-        { 0x0330, 79 },  /* POINTOFFSETENABLE */
-        { 0x0334, 80 },  /* WIREFRAMEOFFSETENABLE */
-        { 0x0338, 81 },  /* SOLIDOFFSETENABLE */
-    };
-    size_t i;
+    int slot;
     /* RECOMP_HLE_D3D8_RS_SIMPLE=0 leaves the array stale, as before this
      * replacement, to tell a wrong state apart from a wrong draw. */
     static int store = -1;
@@ -1103,15 +1247,12 @@ int hle_d3d8_state_store_simple(uint32_t method, uint32_t value)
         const char *e = getenv("RECOMP_HLE_D3D8_RS_SIMPLE");
         store = !(e && *e == '0');
     }
-    method &= 0x1FFCu;
-    for (i = 0; i < sizeof map / sizeof map[0]; i++) {
-        if (map[i].method == method) {
-            if (hle_var_D3D_g_RenderState && store)
-                HLE_MEM32(hle_var_D3D_g_RenderState + 4u * map[i].state) = value;
-            return 1;
-        }
-    }
-    return 0;
+    slot = simple_state_slot(method);
+    if (slot < 0)
+        return 0;
+    if (hle_var_D3D_g_RenderState && store)
+        HLE_MEM32(hle_var_D3D_g_RenderState + 4u * (uint32_t)slot) = value;
+    return 1;
 }
 
 uint32_t hle_d3d8_push_position(void);          /* hle_d3d8_vertex.c */

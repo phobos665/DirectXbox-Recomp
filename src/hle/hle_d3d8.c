@@ -86,6 +86,7 @@ static void held_redraw(void);   /* with the overlay's switches, below */
 
 void hle_d3d8_push_constants_sync(void);   /* hle_d3d8_vertex.c */
 int  hle_d3d8_pb_walking(void);             /* hle_d3d8_vertex.c */
+void hle_d3d8_set_routed_arrays(int on);  /* hle_d3d8_state.c */
 void hle_d3d8_apply_pending_textures(void); /* hle_d3d8_texture.c */
 void hle_d3d8_apply_pending_constants(void); /* hle_d3d8_vertex.c */
 void hle_d3d8_push_skip(void);
@@ -1276,6 +1277,31 @@ uint32_t hle_d3d8_shadow_program_object(void)
     return g_shadow_vs_is_program ? (g_shadow_vs & ~1u) : 0u;
 }
 
+/* The FVF selected now; 0 under a program or a declaration. */
+uint32_t hle_d3d8_shadow_fvf(void)
+{
+    return g_shadow_vs_is_program ? 0u : g_shadow_vs;
+}
+
+/* The texture coordinate sets a draw's host vertex carries, one bit per set
+ * (hle_d3d8_state.c, routed_set): an FVF's first ntex; a fixed-function
+ * declaration's v9-v12 that it lists (ff_from_declaration fills a set it
+ * skips with zeros); all four under a vertex program, which reads its own
+ * registers whatever D3DTSS_TEXCOORDINDEX says. */
+uint32_t hle_d3d8_shadow_texcoord_sets(void)
+{
+    uint32_t sets = 0u, i;
+
+    if (!g_shadow_vs_is_program)
+        return (1u << ((g_shadow_vs >> 8) & 0xFu)) - 1u;
+    if (g_shadow_vs_kind != SHADER_DECLARATION)
+        return 0xFu;
+    for (i = 0; i < 4u; i++)
+        if (HLE_MEM32((g_shadow_vs & ~1u) + 20u + (9u + i) * 16u + 8u) > 0x02u)
+            sets |= 1u << i;
+    return sets;
+}
+
 /* The stream a buffer draw takes its vertices from under the program
  * selected now (struct shadow_program, base_stream); 0 under an FVF. */
 uint32_t hle_d3d8_shadow_base_stream(void)
@@ -1769,9 +1795,10 @@ static int ff_from_declaration(uint32_t handle, uint32_t stride)
         n++;
     }
 
-    /* FVF order: position, normal, diffuse, specular, texture sets. */
+    /* FVF order: position, blend weights, normal, diffuse, specular,
+     * texture sets. */
     {
-        static const int order[] = { 0, 2, 3, 4, 9, 10, 11, 12 };
+        static const int order[] = { 0, 1, 2, 3, 4, 9, 10, 11, 12 };
         int o;
 
         for (o = 0; o < (int)(sizeof order / sizeof order[0]) && !why; o++) {
@@ -1821,6 +1848,20 @@ static int ff_from_declaration(uint32_t handle, uint32_t stride)
                         why = "a position that is not 3 or 4 wide";
                     g_ff.floats[g_ff.count] = floats;
                     break;
+                case 1:
+                    /* Blend weights (v1) follow the position as XYZB1-4,
+                     * for a skinned mesh under D3DRS_VERTEXBLEND (patch
+                     * 0008 blends them). Dropped, every vertex followed
+                     * world matrix 0 alone, and Pirates!' dancers' dresses
+                     * came apart into strips. */
+                    if ((g_ff.fvf & 0x00Eu) != 0x002u)
+                        why = "blend weights on a position that is not XYZ";
+                    else if (floats > 4)
+                        why = "more than four blend weights";
+                    else
+                        g_ff.fvf = (g_ff.fvf & ~0x00Eu) | (DWORD)(0x004 + 2 * floats);
+                    g_ff.floats[g_ff.count] = floats;
+                    break;
                 case 2:
                     if (floats != 3)
                         why = "a normal that is not 3 wide";
@@ -1845,7 +1886,7 @@ static int ff_from_declaration(uint32_t handle, uint32_t stride)
         }
     }
     for (k = 0; k < n; k++)
-        if (in[k].reg == 1 || in[k].reg == 5 || in[k].reg == 6 ||
+        if (in[k].reg == 5 || in[k].reg == 6 ||
             in[k].reg == 7 || in[k].reg == 8 || in[k].reg > 12)
             dropped++;                           /* weights, fog, point size, back colours */
 
@@ -1889,8 +1930,8 @@ static int ff_from_declaration(uint32_t handle, uint32_t stride)
     if (notes < 8 && dropped) {
         notes++;
         fprintf(stderr, "[HLE-D3D8] fixed-function declaration 0x%08X: drawn as FVF "
-                        "0x%08lX without %d input(s) an FVF cannot carry (blend "
-                        "weights, fog, point size or back-face colours)\n",
+                        "0x%08lX without %d input(s) an FVF cannot carry (fog, "
+                        "point size or back-face colours)\n",
                 handle, (unsigned long)g_ff.fvf, dropped);
     }
     return 1;
@@ -1948,7 +1989,12 @@ static int shadow_can_draw(uint32_t xpt, uint32_t stride)
         }
         p = &g_programs[g_shadow_vs_slot];
         if (!p->has_declaration) {
+            static int said;
             g_draws_program++;           /* no vertex layout for the host */
+            if (said++ < 8)
+                fprintf(stderr, "[HLE-D3D8] skipped (no layout): vertex program 0x%08X, slot "
+                        "%d, stride %u, primitive %d\n", (unsigned)g_shadow_vs,
+                        g_shadow_vs_slot, (unsigned)stride, (int)xpt);
             return 0;
         }
         if (stride < p->extent) {        /* the declaration covers more than a vertex */
@@ -1991,7 +2037,11 @@ static int shadow_can_draw(uint32_t xpt, uint32_t stride)
         }
         shadow_use_viewport(1);
     } else {
-        if (fvf_stride(g_shadow_vs) != stride) {
+        /* A wider stride than the FVF is fine: the stream's stride is its own,
+         * with the FVF's attributes at the start of each vertex. Medal of
+         * Honor: Frontline draws FVF 0x142 (24 bytes) from 32-byte vertices,
+         * about one draw a frame, and they used to be dropped here. */
+        if (fvf_stride(g_shadow_vs) > stride) {
             static int said;
             if (said++ < 4)
                 fprintf(stderr, "[HLE-D3D8] skipped (stride): FVF 0x%08X wants stride %u, "
@@ -4487,7 +4537,9 @@ static void inline_draw(void)
             o += tsize[t] * 4u;
         }
     }
+    hle_d3d8_set_routed_arrays(1);   /* read from v9-v12: already routed */
     hle_d3d8_shadow_draw(g_inline_xpt, n, buf, stride, 0);
+    hle_d3d8_set_routed_arrays(0);
     free(buf);
     g_inline_drawn++;
 }
@@ -4861,7 +4913,9 @@ static void push_replay(uint32_t start, uint32_t end)
                 if (!stride || (n * 4u) % stride) {
                     g_push_nostride++;
                 } else {
+                    hle_d3d8_set_routed_arrays(1);   /* inline: attribute order */
                     hle_d3d8_shadow_draw(prim, n * 4u / stride, data, stride, 0);
+                    hle_d3d8_set_routed_arrays(0);
                     g_push_draws++;
                 }
                 prim = 0;

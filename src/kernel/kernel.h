@@ -684,6 +684,9 @@ void xbox_SetCrtLockTable(uint32_t table_va, uint32_t count);
 VOID    __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection);
 VOID    __stdcall xbox_RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION CriticalSection);
 BOOLEAN __stdcall xbox_RtlTryEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection);
+/* Enter (leave = 0) or Leave (1) without ever blocking, for a caller that
+ * keeps the guest lock: 1 when done, 0 to take the usual way. */
+int xbox_RtlCriticalSectionQuick(PRTL_CRITICAL_SECTION CriticalSection, int leave);
 VOID    __stdcall xbox_RtlInitializeCriticalSection(PRTL_CRITICAL_SECTION CriticalSection);
 
 ULONG   __stdcall xbox_RtlNtStatusToDosError(NTSTATUS Status);
@@ -718,6 +721,9 @@ ULONG_PTR __stdcall xbox_MmGetPhysicalAddress(PVOID BaseAddress);
 
 VOID    __stdcall xbox_MmPersistContiguousMemory(PVOID BaseAddress, ULONG NumberOfBytes, BOOLEAN Persist);
 ULONG   __stdcall xbox_MmQueryAddressProtect(PVOID VirtualAddress);
+/* Record the Xbox protection a contiguous allocation was made with, so
+ * MmQueryAddressProtect can report bits the host has no equivalent for. */
+void    xbox_ContiguousProtectNote(uint32_t xbox_va, uint32_t size, uint32_t protect);
 VOID    __stdcall xbox_MmSetAddressProtect(PVOID BaseAddress, ULONG NumberOfBytes, ULONG NewProtect);
 ULONG   __stdcall xbox_MmQueryAllocationSize(PVOID BaseAddress);
 PVOID   __stdcall xbox_MmClaimGpuInstanceMemory(ULONG NumberOfBytes, PULONG NumberOfPaddingBytes);
@@ -920,6 +926,9 @@ BOOLEAN __stdcall xbox_KeConnectInterrupt(PXBOX_KINTERRUPT Interrupt);
 
 /* KeTickCount - exported as a data pointer, not a function */
 extern volatile ULONG xbox_KeTickCount;
+/* KeTickCount's clock: milliseconds, at 1 ms resolution (GetTickCount moves
+ * in 15.6 ms steps). */
+ULONG xbox_TickCountMs(void);
 
 /* ============================================================================
  * Xbox Identity & Stubs (kernel_xbox.c)
