@@ -4133,25 +4133,52 @@ static void bridge_build_oa(uint32_t obj_attrs_va,
  * switch and nothing more: it is off by default, and it is not a fix for the
  * decoder.
  *
+ * RECOMP_SKIP_VIDEO=1 refuses every one. A comma-separated list refuses only
+ * the files whose path holds one of its parts, any case, for a title that also
+ * draws its menus from movies: Tony Hawk's Pro Skater 2X preloads pose0..6.bik
+ * for its main menu and faults later without them, so its start-up is skipped
+ * with RECOMP_SKIP_VIDEO=atvision,treyarch,nevrsoft,intro.
+ *
  * RECOMP_FMV_HOST, just below, is the opposite choice: keep the title's
  * decode and additionally show the video with the host's own player. Use that
  * when the video matters; use this when it is in the way.
  */
+static int recomp_skip_video_named(const char *path, const char *list)
+{
+    while (*list) {
+        size_t n = strcspn(list, ","), i;
+        for (i = 0; n && path[i]; i++)
+            if (_strnicmp(path + i, list, n) == 0)
+                return 1;
+        list += n;
+        if (*list)
+            list++;
+    }
+    return 0;
+}
+
 static int recomp_skip_video(const char *xbox_path)
 {
     static int on = -1;
+    static const char *list;
     static const char *const exts[] = { ".xmv", ".wmv", ".xbv", ".bik" };
     size_t len, i, n;
 
     if (on < 0)
-        on = getenv("RECOMP_SKIP_VIDEO") ? 1 : 0;
+    {
+        list = getenv("RECOMP_SKIP_VIDEO");
+        on = list ? 1 : 0;
+        if (list && (!list[0] || strcmp(list, "1") == 0))
+            list = NULL;
+    }
     if (!on || !xbox_path)
         return 0;
 
     len = strlen(xbox_path);
     for (i = 0; i < sizeof(exts) / sizeof(exts[0]); i++) {
         n = strlen(exts[i]);
-        if (len >= n && _stricmp(xbox_path + len - n, exts[i]) == 0) {
+        if (len >= n && _stricmp(xbox_path + len - n, exts[i]) == 0 &&
+            (!list || recomp_skip_video_named(xbox_path, list))) {
             fprintf(stderr, "  [FILE] RECOMP_SKIP_VIDEO: refusing %s\n",
                     xbox_path);
             fflush(stderr);
