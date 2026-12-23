@@ -25,6 +25,7 @@ from .config import va_to_file_offset, is_code_address
 from .runtime_headers import (NO_SIMD_DEFINE, refresh_runtime_headers,
                               simd_opt_out)
 from . import config as _config
+from . import localregs
 from .disasm import Disassembler
 from .lifter import (Lifter, lift_basic_block, detect_seh_helpers,
                      _RESULT_SNAPSHOT_SETTERS,
@@ -1412,7 +1413,7 @@ class FunctionTranslator:
         """
         self.lifter.referenced_calls = {}
         self.lifter.unimplemented = {}
-        code = self.translate_function(func_addr, func_info)
+        code = localregs.finish(self.translate_function(func_addr, func_info))
         return (code, list(self.lifter.referenced_calls.items()),
                 self.lifter.unimplemented)
 
@@ -2540,7 +2541,8 @@ class BatchTranslator:
             if verbose and (i % 100 == 0 or i == len(func_list) - 1):
                 print(f"  [{i+1}/{len(func_list)}] Translating {name} at 0x{addr:08X}...")
 
-            code = self.translator.translate_function(addr, func_info)
+            code = localregs.finish(
+                self.translator.translate_function(addr, func_info))
             if code:
                 c_chunks.append(code)
                 stats["translated"] += 1
@@ -2982,7 +2984,8 @@ class BatchTranslator:
                 if verbose and (i % 500 == 0 or i == len(work) - 1):
                     print(f"  [{i+1}/{len(work)}] Translating {name}...",
                           file=sys.stderr)
-                codes.append(self.translator.translate_function(addr, func_info))
+                codes.append(localregs.finish(
+                    self.translator.translate_function(addr, func_info)))
             return codes
 
         import multiprocessing
