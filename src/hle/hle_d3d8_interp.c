@@ -43,7 +43,8 @@
  * turned more than 45 degrees or moved by half its distance in one frame
  * is a cut, and drawn as N has it. Only draws whose program goes through
  * the projection are blended: screen-space draws are N's exactly, so the
- * HUD does not shimmer.
+ * HUD does not shimmer. Fixed-function draws are blended for a title in world
+ * space only, through their transforms (set_draw_transforms).
  *
  * A frame is not interpolated (it is "held": the display keeps showing
  * N-1, as at 60) when it has no 3D, when less than 60% of its 3D
@@ -73,6 +74,8 @@
 #include "recomp_config.h"
 #include "../kernel/xbox_memory_layout.h"
 
+IDirect3DDevice8 *hle_d3d8_shadow_device(void);          /* hle_d3d8.c */
+
 #define INTERP_MAX_MULTIPLE  8
 #define INTERP_MAX_AFFINE    64                  /* registers */
 #define INTERP_MAX_REGS      (4 + INTERP_MAX_AFFINE)
@@ -97,13 +100,26 @@ typedef struct {
     int cut;                                     /* matched, but a matrix jumped */
     int reads_proj;                              /* its program reads the projection */
     uint32_t groups;                             /* the affine matrices it reads */
+    int cam;                                     /* world space: a draw of the frame before
+                                                  * through the same camera, or -1 */
+    int ff;                                      /* world space: fixed function in
+                                                  * perspective; its matrices are in ff[] */
 } InterpDraw;
+
+/* What a fixed-function draw is transformed by, as the title set it, and view
+ * times projection laid out as the title's register is (a row each for x, y, z
+ * and w), which is what the cameras are compared by. */
+typedef struct {
+    D3DMATRIX view, proj, world;
+    float     vp[16];
+} InterpTransforms;
 
 typedef struct {
     uint8_t   *ops;
     size_t     len, cap;
     InterpDraw *draws;
     float     *regs;                             /* g_nregs float4s a draw */
+    InterpTransforms *ff;                        /* one a draw; set where draw.ff */
     int        ndraws, cap_draws;
     uint8_t   *retire;                           /* ops run when the list is done */
     size_t     rlen, rcap;
@@ -122,6 +138,11 @@ typedef struct {
 static int        g_multiple;                    /* frames shown a frame drawn; <2 off */
 static int        g_on;
 static int        g_proj = -1, g_aff_first = -1, g_aff_count, g_nregs, g_groups;
+/* A title that draws in world space (xbox_D3D8SetInterpWorldSpace): g_proj is
+ * view times projection, and moving further than g_jump in a frame is a cut. */
+static int        g_world, g_rows = 4;
+static float      g_jump;
+static double     g_move_max;                    /* the camera, in one frame */
 static InterpList g_list[2];
 static int        g_cur;                         /* the list being kept */
 static Prepared  *g_prep;                        /* g_groups a draw of the current list */
@@ -198,6 +219,44 @@ void hle_d3d8_interp_op(void (*fn)(const void *arg), const void *arg, size_t siz
     push(&l->ops, &l->len, &l->cap, fn, arg, size, -1, &l->whole);
 }
 
+/* A fixed-function draw's transforms, as they are now. 0 when it is not in
+ * perspective -- a HUD or a menu -- which is shown as frame N has it. */
+static int keep_transforms(InterpTransforms *t)
+{
+    const D3DMATRIX *v = d3d8_GetTransform(D3DTS_VIEW);
+    const D3DMATRIX *p = d3d8_GetTransform(D3DTS_PROJECTION);
+    const D3DMATRIX *w = d3d8_GetTransform(D3DTS_WORLD);
+    const float *fv = (const float *)v, *fp = (const float *)p;
+    int r, c, k;
+
+    if (!v || !p || !w)
+        return 0;
+    for (r = 0; r < 4; r++)
+        for (c = 0; c < 4; c++) {
+            float x = 0.0f;
+            for (k = 0; k < 4; k++)
+                x += fv[r * 4 + k] * fp[k * 4 + c];
+            t->vp[c * 4 + r] = x;
+        }
+    if (fabsf(t->vp[12]) + fabsf(t->vp[13]) + fabsf(t->vp[14]) < 1e-9f)
+        return 0;
+    t->view = *v;
+    t->proj = *p;
+    t->world = *w;
+    return 1;
+}
+
+/* A D3DMATRIX as four rows of column vectors, the form the blending takes, and
+ * back: the same operation. */
+static void transpose(const float *m, float out[16])
+{
+    int r, c;
+
+    for (r = 0; r < 4; r++)
+        for (c = 0; c < 4; c++)
+            out[c * 4 + r] = m[r * 4 + c];
+}
+
 void hle_d3d8_interp_draw(void (*fn)(const void *arg), const void *arg, size_t size,
                           const HleInterpDrawKey *key)
 {
@@ -222,19 +281,30 @@ void hle_d3d8_interp_draw(void (*fn)(const void *arg), const void *arg, size_t s
             return;
         }
         l->regs = g;
+        if (g_world) {
+            InterpTransforms *t = (InterpTransforms *)realloc(l->ff, (size_t)n * sizeof *t);
+            if (!t) {
+                l->whole = 0;
+                return;
+            }
+            l->ff = t;
+        }
         l->cap_draws = n;
     }
     l->draws[l->ndraws].key = *key;
     l->draws[l->ndraws].match = -1;
     l->draws[l->ndraws].tier = 0;
     l->draws[l->ndraws].cut = 0;
+    l->draws[l->ndraws].cam = -1;
+    l->draws[l->ndraws].ff = g_world && key->ff && l->ff && keep_transforms(&l->ff[l->ndraws]);
     /* Only what the program reads is the draw's: a register it never reads
      * holds whatever was last put there, and may jump about. Asked now,
      * while the draw's program is the one bound. */
     l->draws[l->ndraws].reads_proj =
-        key->uses_proj && g_proj >= 0 && (d3d8_vsh_bound_reads(g_proj, 4) & 1u);
+        key->uses_proj && g_proj >= 0 && (d3d8_vsh_bound_reads(g_proj, 4, 4) & 1u);
     l->draws[l->ndraws].groups =
-        key->uses_proj && g_aff_count ? d3d8_vsh_bound_reads(g_aff_first, g_aff_count) : 0;
+        key->uses_proj && g_aff_count ?
+            d3d8_vsh_bound_reads(g_aff_first, g_aff_count, g_rows) : 0;
     r = l->regs + (size_t)l->ndraws * (size_t)g_nregs * 4;
     if (g_proj >= 0) {
         memcpy(r, c + g_proj * 4, 16 * sizeof(float));
@@ -325,6 +395,10 @@ static const float *draw_translation(const InterpList *l, int i, float out[3])
 {
     const float *r;
 
+    if (l->draws[i].ff) {
+        memcpy(out, (const float *)&l->ff[i].world + 12, 3 * sizeof *out);
+        return out;
+    }
     if (!g_aff_count)
         return NULL;
     r = l->regs + (size_t)i * (size_t)g_nregs * 4 + (g_proj >= 0 ? 16 : 0);
@@ -552,7 +626,8 @@ static void prepare_group(Prepared *p, const float *a, const float *b, int *cut)
     dt = sqrt((p->tb[0] - p->ta[0]) * (p->tb[0] - p->ta[0]) +
               (p->tb[1] - p->ta[1]) * (p->tb[1] - p->ta[1]) +
               (p->tb[2] - p->ta[2]) * (p->tb[2] - p->ta[2]));
-    if (dot < MAX_TURN_COS || dt > MAX_MOVE * fmax(da, db) + 1e-3) {
+    if (dot < MAX_TURN_COS ||
+        dt > (g_jump > 0.0f ? (double)g_jump : MAX_MOVE * fmax(da, db) + 1e-3)) {
         *cut = 1;                                /* a jump, not motion */
         return;
     }
@@ -587,9 +662,156 @@ static void blend_group(const Prepared *p, double a, float *out)
     out[15] = 1.0f;
 }
 
+/* A matrix as 4 rows, whichever way the title loads it. */
+static const float *four_rows(const float *m, float out[16])
+{
+    if (g_rows == 4)
+        return m;
+    memcpy(out, m, 12 * sizeof(float));
+    out[12] = out[13] = out[14] = 0.0f;
+    out[15] = 1.0f;
+    return out;
+}
+
+/* Where a view-projection's camera is: the point its x, y and w rows all send
+ * to 0. FALSE when they do not meet in one, as with an orthographic one. */
+static int camera_at(const float *m, double out[3])
+{
+    const float *r[3];
+    double a[9], b[9], d;
+    int i, k;
+
+    r[0] = m;
+    r[1] = m + 4;
+    r[2] = m + 12;
+    for (i = 0; i < 3; i++)
+        for (k = 0; k < 3; k++)
+            a[i * 3 + k] = r[i][k];
+    d = det3(a);
+    if (fabs(d) < 1e-12)
+        return 0;
+    for (k = 0; k < 3; k++) {
+        memcpy(b, a, sizeof b);
+        for (i = 0; i < 3; i++)
+            b[i * 3 + k] = -(double)r[i][3];
+        out[k] = det3(b) / d;
+    }
+    return 1;
+}
+
+/* Whether the camera moved from a to b, or was put somewhere else. Between
+ * the frames of a motion the rows are close enough to blend as they are: over
+ * a turn of 3 degrees that is out by 0.03% in size, for every draw alike. */
+static int camera_cut(const float *a, const float *b)
+{
+    double pa[3], pb[3], la, lb, dot, d2 = 0.0;
+    int ca = camera_at(a, pa), cb = camera_at(b, pb), i;
+
+    if (ca != cb)
+        return 1;
+    if (!ca)
+        return memcmp(a + 12, b + 12, 4 * sizeof(float)) != 0;
+    dot = (double)a[12] * b[12] + (double)a[13] * b[13] + (double)a[14] * b[14];
+    la = (double)a[12] * a[12] + (double)a[13] * a[13] + (double)a[14] * a[14];
+    lb = (double)b[12] * b[12] + (double)b[13] * b[13] + (double)b[14] * b[14];
+    if (dot < 0.70710678 * sqrt(la * lb))
+        return 1;                                /* turned over 45 degrees */
+    for (i = 0; i < 3; i++)
+        d2 += (pb[i] - pa[i]) * (pb[i] - pa[i]);
+    return g_jump > 0.0f && d2 > (double)g_jump * g_jump;
+}
+
 static const float *regs_of(const InterpList *l, int i)
 {
     return l->regs + (size_t)i * (size_t)g_nregs * 4;
+}
+
+/* The cameras of a frame in world space: each view-projection drawn through,
+ * by target. */
+#define MAX_CAMERAS 32
+typedef struct {
+    const float *vp;
+    const void  *target;
+    int          ff;                             /* fixed function: paired with its kind,
+                                                  * whose transforms it is blended from */
+    int          draw;                           /* the first through it */
+    int          pair;                           /* that draw's in the frame before */
+} InterpCamera;
+
+static int camera_of(InterpCamera *cams, int *n, const InterpList *l, int i)
+{
+    int ff = l->draws[i].ff, c;
+    const float *vp = ff ? l->ff[i].vp : regs_of(l, i);
+    const void *target = l->draws[i].key.target;
+
+    for (c = *n - 1; c >= 0; c--)
+        if (cams[c].target == target && cams[c].ff == ff &&
+            memcmp(cams[c].vp, vp, 16 * sizeof(float)) == 0)
+            return c;
+    if (*n >= MAX_CAMERAS)
+        return -1;
+    cams[*n].vp = vp;
+    cams[*n].target = target;
+    cams[*n].ff = ff;
+    cams[*n].draw = i;
+    cams[*n].pair = -1;
+    return (*n)++;
+}
+
+/* World space: where each draw's camera was in the frame before. The camera is
+ * all that moves a piece of the level, so a piece needs no match of its own,
+ * and must not depend on one: a title that clips its level on the CPU sends
+ * different vertices every frame, and drawn through the new camera among
+ * neighbours drawn through a blended one they come apart. Nor is a match's
+ * camera the draw's: with a split screen one mesh is drawn through each
+ * player's. A camera goes with the nearest of the frame before, on the same
+ * target, that motion could have brought here. */
+static void pair_cameras(InterpList *cur, const InterpList *prev)
+{
+    InterpCamera now[MAX_CAMERAS], was[MAX_CAMERAS];
+    int nnow = 0, nwas = 0, i, c, k;
+
+    for (i = 0; i < prev->ndraws; i++)
+        if (prev->draws[i].reads_proj || prev->draws[i].ff)
+            camera_of(was, &nwas, prev, i);
+    for (i = 0; i < cur->ndraws; i++) {
+        InterpDraw *d = &cur->draws[i];
+        int had = nnow;
+
+        d->cam = -1;
+        if (!d->reads_proj && !d->ff)
+            continue;
+        c = camera_of(now, &nnow, cur, i);
+        if (c < 0)
+            continue;
+        if (nnow > had) {
+            double best = 0.0;
+
+            for (k = 0; k < nwas; k++) {
+                double pa[3], pb[3], far2 = 0.0;
+                int j;
+
+                if (was[k].target != now[c].target || was[k].ff != now[c].ff ||
+                    camera_cut(was[k].vp, now[c].vp))
+                    continue;
+                if (camera_at(was[k].vp, pa) && camera_at(now[c].vp, pb))
+                    for (j = 0; j < 3; j++)
+                        far2 += (pb[j] - pa[j]) * (pb[j] - pa[j]);
+                else
+                    for (j = 0; j < 16; j++)
+                        far2 += (double)(now[c].vp[j] - was[k].vp[j]) *
+                                (now[c].vp[j] - was[k].vp[j]);
+                if (now[c].pair < 0 || far2 < best) {
+                    best = far2;
+                    now[c].pair = was[k].draw;
+                }
+            }
+            if (now[c].pair >= 0 && sqrt(best) > g_move_max &&
+                fabs(now[c].vp[14]) + fabs(now[c].vp[13]) + fabs(now[c].vp[12]) > 0.0)
+                g_move_max = sqrt(best);
+        }
+        d->cam = now[c].pair;
+    }
 }
 
 /* Match frame N (the list kept) to N-1 and get every matched 3D draw's
@@ -623,12 +845,39 @@ static int prepare_frame(void)
         g_prep_cap = n;
     }
     match_frames(cur, prev);
+    if (g_world)
+        pair_cameras(cur, prev);
     for (i = 0; i < cur->ndraws; i++) {
         InterpDraw *d = &cur->draws[i];
 
-        if (!d->key.uses_proj)
+        if (!d->key.uses_proj && !d->ff)
             continue;
         prims3d += d->key.prims;
+        if (g_world && (d->reads_proj || d->ff) && d->cam < 0) {
+            matched += d->key.prims;             /* seen from somewhere new */
+            cut += d->key.prims;
+            d->cut = 1;
+            continue;
+        }
+        if (d->ff) {                             /* the camera, and its own world matrix */
+            matched += d->key.prims;
+            if (g_groups > 0) {
+                float ta[16], tb[16];
+                int jump = 0;
+
+                g_prep[i * g_groups].ok = 0;
+                if (d->match >= 0 && prev->draws[d->match].ff) {
+                    transpose((const float *)&prev->ff[d->match].world, ta);
+                    transpose((const float *)&cur->ff[i].world, tb);
+                    prepare_group(&g_prep[i * g_groups], ta, tb, &jump);
+                }
+            }
+            continue;
+        }
+        if (g_world && !d->groups) {
+            matched += d->key.prims;             /* the camera is all that moves it */
+            continue;
+        }
         if (d->match < 0)
             continue;
         matched += d->key.prims;
@@ -636,8 +885,11 @@ static int prepare_frame(void)
             const float *a = regs_of(prev, d->match) + (g_proj >= 0 ? 16 : 0);
             const float *b = regs_of(cur, i) + (g_proj >= 0 ? 16 : 0);
             for (g = 0; g < g_groups; g++) {
+                float ta[16], tb[16];
                 if ((d->groups >> g) & 1u)
-                    prepare_group(&g_prep[i * g_groups + g], a + g * 16, b + g * 16, &d->cut);
+                    prepare_group(&g_prep[i * g_groups + g],
+                                  four_rows(a + g * g_rows * 4, ta),
+                                  four_rows(b + g * g_rows * 4, tb), &d->cut);
                 else
                     g_prep[i * g_groups + g].ok = 0;
             }
@@ -694,6 +946,11 @@ static void set_draw_registers(int i, double a)
     int g, k;
 
     memcpy(out, b, (size_t)g_nregs * 4 * sizeof(float));
+    if (g_world && d->cam >= 0) {
+        const float *pa = regs_of(prev, d->cam);
+        for (k = 0; k < 16; k++)
+            out[k] = (float)((1.0 - a) * pa[k] + a * b[k]);
+    }
     if (blend) {
         const float *pa = regs_of(prev, d->match);
         float *o = out;
@@ -701,15 +958,19 @@ static void set_draw_registers(int i, double a)
         if (g_proj >= 0) {
             /* The same kind of projection both sides (the last row says
              * perspective or not), or it is a change of view, not motion. */
-            if (d->reads_proj && memcmp(pa + 12, b + 12, 4 * sizeof(float)) == 0)
+            if (!g_world && d->reads_proj &&
+                memcmp(pa + 12, b + 12, 4 * sizeof(float)) == 0)
                 for (k = 0; k < 16; k++)
                     o[k] = (float)((1.0 - a) * pa[k] + a * b[k]);
             o += 16;
         }
         for (g = 0; g < g_groups; g++) {
             const Prepared *p = &g_prep[i * g_groups + g];
-            if (p->ok)
-                blend_group(p, a, o + g * 16);
+            if (p->ok) {
+                float m[16];
+                blend_group(p, a, m);
+                memcpy(o + g * g_rows * 4, m, (size_t)g_rows * 4 * sizeof(float));
+            }
         }
     }
     if (g_proj >= 0) {
@@ -719,6 +980,55 @@ static void set_draw_registers(int i, double a)
     } else if (g_aff_count) {
         d3d8_vsh_set_constant(g_aff_first, out, g_aff_count);
     }
+}
+
+static void lerp16(const D3DMATRIX *from, const D3DMATRIX *to, double a, D3DMATRIX *out)
+{
+    const float *f = (const float *)from, *t = (const float *)to;
+    float *o = (float *)out;
+    int k;
+
+    for (k = 0; k < 16; k++)
+        o[k] = (float)((1.0 - a) * f[k] + a * t[k]);
+}
+
+/* A fixed-function draw's transforms at a: the view and the projection term by
+ * term, as the level's register is, so the two stay together; its world matrix
+ * as an object's. */
+static void set_draw_transforms(int i, double a)
+{
+    const InterpList *cur = &g_list[g_cur], *prev = &g_list[g_cur ^ 1];
+    const InterpDraw *d = &cur->draws[i];
+    IDirect3DDevice8 *dev = hle_d3d8_shadow_device();
+    D3DMATRIX m;
+
+    if (d->cam < 0)
+        return;
+    lerp16(&prev->ff[d->cam].view, &cur->ff[i].view, a, &m);
+    host_SetTransform(dev, D3DTS_VIEW, &m);
+    lerp16(&prev->ff[d->cam].proj, &cur->ff[i].proj, a, &m);
+    host_SetTransform(dev, D3DTS_PROJECTION, &m);
+    if (g_groups > 0 && g_prep[i * g_groups].ok) {
+        float rows[16];
+
+        blend_group(&g_prep[i * g_groups], a, rows);
+        transpose(rows, (float *)&m);
+        host_SetTransform(dev, D3DTS_WORLD, &m);
+    }
+}
+
+/* Frame N's own back: the draws after it that are not blended use them, and so
+ * does the title's next frame. */
+static void restore_draw_transforms(int i)
+{
+    const InterpList *cur = &g_list[g_cur];
+    IDirect3DDevice8 *dev = hle_d3d8_shadow_device();
+
+    if (cur->draws[i].cam < 0)
+        return;
+    host_SetTransform(dev, D3DTS_VIEW, &cur->ff[i].view);
+    host_SetTransform(dev, D3DTS_PROJECTION, &cur->ff[i].proj);
+    host_SetTransform(dev, D3DTS_WORLD, &cur->ff[i].world);
 }
 
 /* ---------------------------------------------------------- drawing it */
@@ -743,9 +1053,14 @@ static void redraw(double a)
     hle_d3d8_interp_rec = 0;                     /* what is drawn now is not kept */
     for (off = 0; off < cur->len; ) {
         op_header *h = (op_header *)(cur->ops + off);
-        if (h->draw >= 0)
+        int ff = h->draw >= 0 && cur->draws[h->draw].ff;
+        if (ff)
+            set_draw_transforms(h->draw, a);
+        else if (h->draw >= 0)
             set_draw_registers(h->draw, a);
         h->fn(h->size ? (const void *)(h + 1) : NULL);
+        if (ff)
+            restore_draw_transforms(h->draw);
         off += sizeof(op_header) + INTERP_ALIGN(h->size);
     }
     if (g_dump_prefix && g_swaps + 1 >= g_dump_from && g_dumped < 24) {
@@ -856,17 +1171,22 @@ static long long gate_idle(long long now, long long release)
  * what was kept, since its draws carry the old ones. */
 static void follow_registers(void)
 {
-    int proj, first, count;
+    int proj, first, count, rows, world;
+    float jump;
 
     d3d8_vsh_interp_registers(&proj, &first, &count);
+    world = d3d8_vsh_interp_world_space(&rows, &jump);
     if (count > INTERP_MAX_AFFINE)
-        count = INTERP_MAX_AFFINE;
-    if (proj == g_proj && first == g_aff_first && count == g_aff_count && g_nregs)
+        count = INTERP_MAX_AFFINE - INTERP_MAX_AFFINE % rows;
+    g_jump = jump;
+    if (world == g_world && rows == g_rows && proj == g_proj && first == g_aff_first && count == g_aff_count && g_nregs)
         return;
     g_proj = proj;
     g_aff_first = first;
     g_aff_count = count;
-    g_groups = count / 4;
+    g_world = world;
+    g_rows = rows;
+    g_groups = count / rows;
     g_nregs = (proj >= 0 ? 4 : 0) + count;
     list_retire(&g_list[0]);
     list_retire(&g_list[1]);
@@ -875,14 +1195,17 @@ static void follow_registers(void)
         for (i = 0; i < 2; i++) {
             free(g_list[i].regs);
             free(g_list[i].draws);
+            free(g_list[i].ff);
+            g_list[i].ff = NULL;
             g_list[i].regs = NULL;
             g_list[i].draws = NULL;
             g_list[i].cap_draws = 0;
         }
     }
-    fprintf(stderr, "[INTERP] blending c%d-c%d as the projection, %s%d affine "
-            "matrices from c%d\n", proj, proj + 3, proj < 0 ? "(none) " : "",
-            g_groups, first);
+    fprintf(stderr, "[INTERP] blending c%d-c%d as the %s, %s%d affine "
+            "matrices of %d rows from c%d\n", proj, proj + 3,
+            world ? "view and projection" : "projection", proj < 0 ? "(none) " : "",
+            g_groups, rows, first);
     fflush(stderr);
 }
 
@@ -973,7 +1296,11 @@ void hle_d3d8_interp_report(void)
             g_redraws ? g_off_ms_sum / (double)g_redraws : 0.0, g_off_ms_max,
             g_redraws ? g_alpha_sum / (double)g_redraws : 0.0,
             g_on ? "" : " (off)");
+    if (g_world)
+        fprintf(stderr, "[INTERP]   the camera moved up to %.4g units in a frame (over "
+                "%.4g is a cut)\n", g_move_max, (double)g_jump);
     fflush(stderr);
+    g_move_max = 0.0;
     g_frames = g_shown = g_late = g_held_2d = g_held_match = g_held_cut = 0;
     g_held_other = 0;
     g_matched_sum = g_redraw_ms_sum = g_redraw_ms_max = 0.0;

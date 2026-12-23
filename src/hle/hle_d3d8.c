@@ -1091,6 +1091,9 @@ typedef struct {
 static void shadow_track_vertex_shader(uint32_t guest, int has_function,
                                        uint32_t header, const DWORD *code,
                                        const shadow_decl_tokens *tokens);
+struct shadow_program;
+static void decl_attr(const struct shadow_program *p, uint32_t object, uint32_t i,
+                      uint32_t *stream, uint32_t *offset, uint32_t *format);
 static void shadow_keep_early_vertex_shader(uint32_t guest, int has_function,
                                             uint32_t header, const DWORD *code,
                                             const shadow_decl_tokens *tokens);
@@ -1277,6 +1280,18 @@ uint32_t hle_d3d8_shadow_program_object(void)
     return g_shadow_vs_is_program ? (g_shadow_vs & ~1u) : 0u;
 }
 
+/* Register i of the declaration selected now: its stream, offset and X_D3DVSDT
+ * type, from the title's tokens where the shader object is laid out otherwise
+ * (struct shadow_program, use_tokens). The type is 0 under an FVF. */
+void hle_d3d8_shadow_decl_attr(uint32_t i, uint32_t *stream, uint32_t *offset,
+                               uint32_t *format)
+{
+    *stream = *offset = *format = 0u;
+    if (g_shadow_vs_is_program && i < 16u)
+        decl_attr(g_shadow_vs_slot >= 0 ? &g_programs[g_shadow_vs_slot] : NULL,
+                  g_shadow_vs & ~1u, i, stream, offset, format);
+}
+
 /* The FVF selected now; 0 under a program or a declaration. */
 uint32_t hle_d3d8_shadow_fvf(void)
 {
@@ -1296,9 +1311,13 @@ uint32_t hle_d3d8_shadow_texcoord_sets(void)
         return (1u << ((g_shadow_vs >> 8) & 0xFu)) - 1u;
     if (g_shadow_vs_kind != SHADER_DECLARATION)
         return 0xFu;
-    for (i = 0; i < 4u; i++)
-        if (HLE_MEM32((g_shadow_vs & ~1u) + 20u + (9u + i) * 16u + 8u) > 0x02u)
+    for (i = 0; i < 4u; i++) {
+        uint32_t stream, offset, format;
+
+        hle_d3d8_shadow_decl_attr(9u + i, &stream, &offset, &format);
+        if (format > 0x02u)
             sets |= 1u << i;
+    }
     return sets;
 }
 
@@ -1771,10 +1790,10 @@ static UINT ff_format_size(uint32_t format)
 
 /* Build g_ff from the selected declaration-only shader object. 1 when the host
  * can draw it; otherwise 0, with a note the first few times saying why. */
-static int ff_from_declaration(uint32_t handle, uint32_t stride)
+static int ff_from_declaration(uint32_t stride)
 {
     static int notes;
-    uint32_t object = handle & ~1u, i;
+    uint32_t handle = g_shadow_vs, i;
     int have_tex[4] = { 0, 0, 0, 0 }, ntex = 0, dropped = 0;
     struct { int reg; uint32_t stream, offset, format; } in[16];
     int n = 0, k;
@@ -1783,14 +1802,14 @@ static int ff_from_declaration(uint32_t handle, uint32_t stride)
 
     memset(&g_ff, 0, sizeof g_ff);
     for (i = 0; i < 16u; i++) {
-        uint32_t attr = object + 20u + i * 16u;
-        uint32_t format = HLE_MEM32(attr + 8u);
+        uint32_t stream, offset, format;
 
+        hle_d3d8_shadow_decl_attr(i, &stream, &offset, &format);
         if (format <= 0x02u)
             continue;                            /* not in the declaration */
         in[n].reg = (int)i;
-        in[n].stream = HLE_MEM32(attr);
-        in[n].offset = HLE_MEM32(attr + 4u);
+        in[n].stream = stream;
+        in[n].offset = offset;
         in[n].format = format;
         n++;
     }
@@ -1973,7 +1992,7 @@ static int shadow_can_draw(uint32_t xpt, uint32_t stride)
 
         if (g_shadow_vs_kind == SHADER_DECLARATION) {
             /* fixed function by declaration: drawn as the equivalent FVF */
-            if (!ff_from_declaration(g_shadow_vs, stride)) {
+            if (!ff_from_declaration(stride)) {
                 g_draws_declaration++;
                 return 0;
             }
@@ -3762,11 +3781,12 @@ static int decl_from_tokens(uint32_t decl, shadow_decl_tokens *t)
 }
 
 /* Register i's stream, offset and X_D3DVSDT type: from the tokens when this
- * program uses them, else from the shader object's parsed copy. */
+ * program uses them, else from the shader object's parsed copy. p is NULL for
+ * a shader that is not in the table. */
 static void decl_attr(const struct shadow_program *p, uint32_t object, uint32_t i,
                       uint32_t *stream, uint32_t *offset, uint32_t *format)
 {
-    if (p->use_tokens) {
+    if (p && p->use_tokens) {
         *stream = p->tok.stream[i];
         *offset = p->tok.offset[i];
         *format = p->tok.format[i];
@@ -4045,11 +4065,10 @@ HLE_EXPORT(D3DDevice_CreateVertexShader)
         const DWORD *code = function ? (const DWORD *)HLE_PTR(function + 4) : NULL;
         shadow_decl_tokens tokens;
 
-        /* Only a program's declaration is ever read from its tokens. */
-        if (function)
-            decl_from_tokens(declaration, &tokens);
-        else
-            memset(&tokens, 0, sizeof tokens);
+        /* A declaration with no program needs them as much: Tony Hawk's Pro
+         * Skater 2X (XDK 3947) draws the Hangar's helicopter through one, read
+         * from the object it had no position, and every draw was skipped. */
+        decl_from_tokens(declaration, &tokens);
         if (g_shadow)
             shadow_track_vertex_shader(guest, function != 0, header, code, &tokens);
         else
@@ -4152,7 +4171,7 @@ static void shadow_track_vertex_shader(uint32_t guest, int has_function,
                 : kind == SHADER_HOST_PROGRAM ? "host program" : "program not replayed",
                 slot < 0 ? " (table full, not tracked)" : "");
         note_vertex_attributes(guest);
-        if (slot >= 0 && kind == SHADER_HOST_PROGRAM && tokens && tokens->regs > 0) {
+        if (slot >= 0 && kind != SHADER_NOT_REPLAYED && tokens && tokens->regs > 0) {
             g_programs[slot].tok = *tokens;
             if (!decl_object_agrees(&g_programs[slot], guest & ~1u)) {
                 static int said;

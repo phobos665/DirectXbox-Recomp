@@ -623,7 +623,17 @@ def default_input_seq(seconds):
     return ",".join(steps)
 
 
+def keep_awake():
+    """Hold off Windows' idle sleep until this process ends. An unattended run
+    is idle as far as Windows can tell, and a computer that slept through one
+    leaves a result that looks like a hang."""
+    if os.name == "nt":
+        import ctypes
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000001)  # CONTINUOUS | SYSTEM_REQUIRED
+
+
 def run_title(t, seconds, out_dir, extra_env=None):
+    keep_awake()
     if not t["exe"].is_file():
         return {"verdict": "not built", "exit": None, "boot": False,
                 "device": False, "swaps": 0, "draws": 0, "draws_skipped": 0,

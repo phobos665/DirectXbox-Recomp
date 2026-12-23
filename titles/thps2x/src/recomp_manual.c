@@ -141,8 +141,114 @@ extern uint32_t g_xbox_code_hi;
  *       g_eax = result;
  *   }
  */
+
+/* ── The widescreen camera, and frame interpolation ────────── */
+
+/*
+ * The game has no 16:9 mode: it creates its device at 640x480 whatever the
+ * console says and never reads the video settings. So widescreen here widens
+ * its camera (Hor+), in the levels only. Its other screens (menus, the skater
+ * and level selection, checklists, movies) are laid out for 4:3, most of them
+ * as panels in perspective, and are shown at 4:3 between bars.
+ *
+ * xboxrecomp src/d3d/d3d8_xbox.h:
+ */
+extern float xbox_D3D8ClaimHorPlus(void);
+extern void  xbox_D3D8SetWideFrames(int wide);
+extern void  xbox_D3D8SetInterpWorldSpace(int view_projection, int affine_first,
+                                          int affine_count, int affine_rows, float jump);
+
+#define THPS2X_X_SCALE  0x0030458Cu     /* how much sub_00190FB0 scales x, 0x1000 = 1 */
+
+/* Further than this in a frame is a new camera or a respawn, not motion: the
+ * camera moves up to about 130 units a frame in the recorded demos. */
+#define THPS2X_JUMP     400.0f
+
+static float    g_thps2x_factor = 1.0f;
+static uint32_t g_thps2x_x_scale;       /* as the game worked it out */
+static int      g_thps2x_since_level = 1000;    /* pad reads since a level was drawn */
+
+static uint32_t thps2x_mem32(uint32_t va)
+{
+    return *(volatile uint32_t *)((uintptr_t)va + g_xbox_mem_offset);
+}
+
+static void thps2x_set_mem32(uint32_t va, uint32_t v)
+{
+    *(volatile uint32_t *)((uintptr_t)va + g_xbox_mem_offset) = v;
+}
+
+/* Before anything is drawn, not at the first camera: until the claim the
+ * toolkit scales a register of its own choosing. */
+static void thps2x_renderer_setup(void)
+{
+    g_thps2x_factor = xbox_D3D8ClaimHorPlus();
+    if (g_thps2x_factor <= 0.0f)
+        g_thps2x_factor = 1.0f;
+    if (g_thps2x_factor != 1.0f) {
+        xbox_D3D8SetWideFrames(0);
+        fprintf(stderr, "[THPS2X] level camera: x scale times %.4g (widescreen)\n",
+                (double)g_thps2x_factor);
+    }
+    /* The levels are drawn in world space through view times projection at
+     * c117 (shaders/geom.xvu), the skaters through two world-space bones a
+     * draw, 3 registers each, at c96 and c99 (skin.xvu). */
+    xbox_D3D8SetInterpWorldSpace(117, 96, 6, 3, THPS2X_JUMP);
+}
+
+/* sub_00193020(w, h, pixels): works out the x and y scales that show the world
+ * in proportion in a viewport of any shape on a 4:3 screen. Reason for the
+ * override: to know the x scale it chose, which a level's camera multiplies. */
+extern void sub_00193020_gen(void);
+void sub_00193020(void)
+{
+    sub_00193020_gen();
+    g_thps2x_x_scale = thps2x_mem32(THPS2X_X_SCALE);
+}
+
+/* sub_00190FB0(camera): builds the projection, the view matrix the CPU culls
+ * with and the culling field of view, all from the x scale. Reason for the
+ * override: a level's camera gets the wider x scale and every other one the
+ * game's own, told apart by who calls. sub_00159C30 draws a level's view, one
+ * for each player; sub_00091AB0 and sub_0018B050 are passes inside it. */
+extern void sub_00190FB0_gen(void);
+void sub_00190FB0(void)
+{
+    uint32_t from = thps2x_mem32(g_esp);
+
+    if (g_thps2x_factor != 1.0f && g_thps2x_x_scale) {
+        int level = from == 0x00159CA7u || from == 0x00091B25u || from == 0x0018B05Bu;
+
+        thps2x_set_mem32(THPS2X_X_SCALE, level
+            ? (uint32_t)((float)g_thps2x_x_scale * g_thps2x_factor + 0.5f)
+            : g_thps2x_x_scale);
+        if (from == 0x00159CA7u && g_thps2x_since_level) {
+            g_thps2x_since_level = 0;
+            xbox_D3D8SetWideFrames(1);
+        }
+    }
+    sub_00190FB0_gen();
+}
+
+/* sub_001B0E70(): reads the pads, once a frame on every screen. Reason for the
+ * override: a few of them with no level drawn is a screen shown at 4:3. */
+extern void sub_001B0E70_gen(void);
+void sub_001B0E70(void)
+{
+    if (g_thps2x_factor != 1.0f && ++g_thps2x_since_level == 4)
+        xbox_D3D8SetWideFrames(0);
+    sub_001B0E70_gen();
+}
+
 recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
 {
+    static int ready;
+
+    if (!ready) {
+        ready = 1;
+        thps2x_renderer_setup();
+    }
+
     /*
      * TODO: Add your overrides here. Examples:
      *
@@ -259,7 +365,6 @@ void recomp_icall_fail_log(uint32_t va)
     RECOMP_DIAG_UNLOCK();
     fflush(stderr);
 }
-
 /* An indirect call whose target is not code: a null or wild function pointer.
  *
  * Skipping these is right -- calling a data address is worse -- but skipping

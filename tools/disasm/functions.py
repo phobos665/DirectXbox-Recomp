@@ -1032,9 +1032,11 @@ class FunctionDetector:
         # nowhere else. Excluding them left those constructors with no body at
         # all, and _initterm silently skipped every one.
         targets = set()
-        # target -> the values stored beside it in the same table. Used below
-        # as the extra evidence a long body needs.
-        table_mates: Dict[int, Set[int]] = {}
+        # target -> the tables it is stored in, each the set of that table's
+        # values. Used below as the extra evidence a long body needs. The sets
+        # are shared: a copy per target is the square of a table's length, and
+        # Burnout 2's ran a 32 GB machine out of memory.
+        table_mates: Dict[int, List[Set[int]]] = {}
         # Values seen only as a lone word, never in a table run. Burnout 2's
         # callback 0x0010A9F0 is one: a registration record {name, 1, fn, ...}
         # with no neighbouring code pointer.
@@ -1097,7 +1099,7 @@ class FunctionDetector:
                 values = {int.from_bytes(data[o:o + 4], "little") for o in run}
                 for value in values:
                     targets.add(value)
-                    table_mates.setdefault(value, set()).update(values - {value})
+                    table_mates.setdefault(value, []).append(values)
 
         # Tables inside a code section, which the loop above skips. XDK
         # library sections (D3D, DSOUND, XPP) are executable and carry their
@@ -1160,13 +1162,13 @@ class FunctionDetector:
                     values = set(run)
                     for v in values:
                         targets.add(v)
-                        table_mates.setdefault(v, set()).update(values - {v})
+                        table_mates.setdefault(v, []).append(values)
                 run = []
             if len(run) >= 2:
                 values = set(run)
                 for v in values:
                     targets.add(v)
-                    table_mates.setdefault(v, set()).update(values - {v})
+                    table_mates.setdefault(v, []).append(values)
 
         # Alias entries, not candidates.
         #
@@ -1264,8 +1266,9 @@ class FunctionDetector:
                         continue
                 elif not self.engine.probes_as_function_body(target,
                                                              max_insns=64):
-                    mates = table_mates.get(target, ())
-                    if not ((any(m in self.functions for m in mates)
+                    tables = table_mates.get(target, ())
+                    if not ((any(m != target and m in self.functions
+                                 for table in tables for m in table)
                              and self._starts_after_boundary(target)
                              and self.engine.probes_as_function_body(target))
                             or self._is_padded_entry(target)):

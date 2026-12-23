@@ -104,14 +104,26 @@ static inline void qemu_thread_join(QemuThread *t) {
  * answered for). A buffer in the XBE image -- TimeSplitters 2 plays four
  * from 0x00209090 -- is in low RAM, and read through the window it was
  * another allocation's bytes.
+ *
+ * That record is per page and the last answer wins, while both storages can
+ * hold live data at one physical address. An access that knows which it means
+ * says so with one of these bits above the address. The chip's own tables
+ * (voices, scatter-gather entries, segment lists, notifiers) span pages and so
+ * need physically contiguous memory, which only the window gives. Tony Hawk's
+ * Pro Skater 2X has its voice array at 0x81148000 and Bink's sound buffer at
+ * 0x0114A000: when the buffer was set up, voice 64 became a piece of it.
  * ============================================================ */
+#define APU_PHYS_WINDOW (1ull << 40)
+#define APU_PHYS_LOW    (1ull << 41)
 
 extern uint8_t *g_apu_ram_ptr; /* the window's host address; kept for callers */
 uint32_t xbox_PhysToGuest(uint32_t phys);      /* kernel/xbox_memory_layout.c */
 extern ptrdiff_t g_xbox_mem_offset;
 
 static inline uint8_t *apu_phys_ptr(hwaddr addr) {
-    uint32_t va = xbox_PhysToGuest((uint32_t)(addr & 0x03FFFFFF));
+    uint32_t phys = (uint32_t)(addr & 0x03FFFFFF);
+    uint32_t va = (addr & APU_PHYS_WINDOW) ? 0x80000000u + phys :
+                  (addr & APU_PHYS_LOW) ? phys : xbox_PhysToGuest(phys);
     return (uint8_t *)((uintptr_t)va + g_xbox_mem_offset);
 }
 

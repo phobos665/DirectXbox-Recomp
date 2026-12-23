@@ -218,6 +218,10 @@ off by default, and it is not a fix for the decoder. `RECOMP_FMV_HOST` is the
 opposite choice and already existed: keep the title's decode and additionally
 show the video with the host's own player. Use that when the video matters.
 
+(Dec 2026: a comma-separated list refuses only the files whose path holds one
+of its parts, `RECOMP_SKIP_VIDEO=atvision,intro`, for a title that draws its
+menus from movies as well.)
+
 With the video skipped, **the crash is gone**, and the title is alive rather
 than stuck:
 

@@ -396,6 +396,24 @@ HLE_EXPORT(XInputGetState)
     HLE_RETURN(result);
 }
 
+/* DWORD XInputPoll(HANDLE) -- ask the pad for a report now, for a title that
+ * opened it with fAutoPoll off. XInputGetState samples the host whenever it is
+ * called, so there is nothing to ask for; what matters is the answer. XAPI's own
+ * body took our handle for its object and said ERROR_DEVICE_NOT_CONNECTED, and
+ * Tony Hawk's Pro Skater 2X, which polls before it uses each state, threw every
+ * press away. */
+HLE_EXPORT(XInputPoll)
+{
+    uint32_t handle = HLE_ARG(0), packet;
+    RecompInputGamepad pad;
+    int connected;
+
+    lock();
+    connected = recomp_input_get_state(&g_model, handle, &packet, &pad);
+    unlock();
+    HLE_RETURN(connected ? ERR_SUCCESS : ERR_DEVICE_NOT_CONNECTED);
+}
+
 /* DWORD XInputSetState(HANDLE, PXINPUT_FEEDBACK) -- rumble. Recorded, and the
  * request's status (the header's first word) completed at once: on hardware
  * it reads ERROR_IO_PENDING until the motors take the value. */
