@@ -7,6 +7,7 @@
  */
 #include "audio_output.h"
 #include "audio_health.h"
+#include "audio_speakers.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -115,6 +116,7 @@ IXAudio2SubmixVoice *meter_mix;
    XAudio2's reverb, which takes I3DL2 parameters as the console's does.
    Silent (volume 0) until a title describes a room. */
 IXAudio2SubmixVoice *reverb_voice;
+int centre_fold_all;                 /* RECOMP_AUDIO_CENTRE_FOLD=1, read at start-up */
 uint32_t reverb_inputs;             /* 1, or 2 where the reverb would not take mono */
 Submix submixes[kSubmixCount];
 /* The APU path's stream (recomp_audio_output_mix_*): one float source voice
@@ -317,14 +319,30 @@ void applySends(IXAudio2Voice *v, uint32_t channels, uint32_t route)
     }
 }
 
-/* The speaker and reverb levels of `mix` on `v`, which has `channels`. */
-void applyLevels(IXAudio2Voice *v, uint32_t channels, const RecompAudioMix &mix)
+/* The speaker and reverb levels of `mix` on `v`, which has `channels`;
+   `direct` for a source voice heard as it is (not a mix-in buffer's submix,
+   whose channels may be copies of one mono voice). */
+void applyLevels(IXAudio2Voice *v, uint32_t channels, const RecompAudioMix &mix, bool direct)
 {
     float matrix[2 * XAUDIO2_MAX_AUDIO_CHANNELS] = {};
+    /* A stereo voice's one-sided centre stays off a stereo device
+       (audio_speakers.h); only a device with both fronts and no centre counts. */
+    const int has_centre = masterChannel(SPEAKER_FRONT_CENTER) >= 0 ||
+                           masterChannel(SPEAKER_FRONT_LEFT) < 0 ||
+                           masterChannel(SPEAKER_FRONT_RIGHT) < 0;
+    /* foldSpeaker's rule, per side: a back with no back or side speaker goes to
+       its front. */
+    const int back_folds =
+        (masterChannel(SPEAKER_BACK_LEFT) < 0 && masterChannel(SPEAKER_SIDE_LEFT) < 0 ? 1 : 0) |
+        (masterChannel(SPEAKER_BACK_RIGHT) < 0 && masterChannel(SPEAKER_SIDE_RIGHT) < 0 ? 2 : 0);
+    float levels[2][RECOMP_SPEAKERS];
+    std::memcpy(levels, mix.levels, sizeof levels);
+    if (direct)
+        recomp_audio_scale_stereo_centre(channels, has_centre, back_folds, centre_fold_all, levels);
     for (uint32_t c = 0; c < channels && c < 2; ++c)
         for (int s = 0; s < RECOMP_SPEAKERS; ++s)
-            if (mix.levels[c][s] != 0.0f)
-                foldSpeaker(matrix, channels, c, s, mix.levels[c][s]);
+            if (levels[c][s] != 0.0f)
+                foldSpeaker(matrix, channels, c, s, levels[c][s]);
     v->SetOutputMatrix(dryTarget(), channels, master_channels, matrix);
     if (reverb_voice) {
         float send[2 * 2] = {};
@@ -363,7 +381,7 @@ void applyMix(uint32_t slot, OutputVoice &voice)
                         (sub->channels == 1 && voice.channels == 2) ? 0.5f : 1.0f;
         voice.source->SetOutputMatrix(sub->voice, voice.channels, sub->channels, matrix);
     } else {
-        applyLevels(voice.source, voice.channels, mix);
+        applyLevels(voice.source, voice.channels, mix, true);
     }
     XAUDIO2_FILTER_PARAMETERS filter{LowPassFilter, XAUDIO2_MAX_FILTER_FREQUENCY, 1.0f};
     if (mix.filter.low_pass) {
@@ -536,6 +554,7 @@ extern "C" void recomp_audio_output_initialize(void)
                          meter_on ? "metering the mix" : "could not attach the meter");
         }
     }
+    centre_fold_all = recomp_audio_centre_fold_all();   /* before any voice mixes */
     /* The I3DL2 room. XAudio2's reverb takes I3DL2 parameters through
        ReverbConvertI3DL2ToNative, as the console's DSP reverb takes them from
        IDirectSound_SetI3DL2Listener. RECOMP_AUDIO_REVERB=0 for none. */
@@ -673,7 +692,7 @@ extern "C" void recomp_audio_output_set_submix(uint32_t key, uint32_t channels,
         std::fprintf(stderr, "[audio-output] mix-in buffer %08X: %u-channel submix\n",
                      key, channels);
     }
-    applyLevels(sub->voice, channels, *mix);
+    applyLevels(sub->voice, channels, *mix, false);
     sub->voice->SetVolume(gainOf(volume_hundredth_db));
 }
 
