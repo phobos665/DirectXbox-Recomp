@@ -140,12 +140,20 @@ def main():
         shutil.rmtree(out)
     (out / "saves").mkdir(parents=True)
 
+    # Settings of its own: the player's files hold what they chose for playing,
+    # and a build that finds none writes one that outlives it. The shader cache
+    # beside them is kept from run to run.
+    user = work / "user"
+    shutil.rmtree(user / "titles", ignore_errors=True)
+    user.mkdir(parents=True, exist_ok=True)
+
     env = dict(os.environ)
     env.update({
         "RECOMP_MUTE": "1",
         "RECOMP_WINDOW_BACKGROUND": "1",
         "RECOMP_GAME_DIR": str(mirror),
         "RECOMP_SAVE_DIR": str(out / "saves"),
+        "RECOMP_USER_DIR": str(user),
         "RECOMP_INPUT_SEQ": args.seq,
     })
     if args.dump:
@@ -154,6 +162,7 @@ def main():
             "RECOMP_HLE_D3D8_DUMP": str(out / "frames" / "f"),
             "RECOMP_HLE_D3D8_DUMP_EVERY": str(args.dump),
             "RECOMP_HLE_D3D8_DUMP_MINDRAWS": "1",
+            "RECOMP_HLE_D3D8_DUMP_MAX": "400",
         })
     for kv in args.env:
         k, _, v = kv.partition("=")
@@ -165,6 +174,7 @@ def main():
     log = out / "run.log"
     start = time.time()
     with open(log, "wb") as f:
+        cm.keep_awake()
         p = subprocess.Popen([str(exe)], cwd=str(exe.parent), env=env,
                              stdout=f, stderr=subprocess.STDOUT)
         try:
