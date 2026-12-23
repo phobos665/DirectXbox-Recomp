@@ -239,6 +239,7 @@ def find_candidates(data, sections, limit, cs):
 def lift(data, sections, candidates):
     """Lift each candidate through the real FunctionTranslator."""
     from tools.recomp import config
+    from tools.recomp import localregs
     from tools.recomp.translator import FunctionTranslator
     from .corpus_run import _CONFIG_GLOBALS
 
@@ -255,7 +256,7 @@ def lift(data, sections, candidates):
             kernel_thunk_addr=0, origin="conformance-xbe")
         tr = FunctionTranslator(data, func_db)
         for va, size, _ in candidates:
-            body = tr.translate_function(va, func_db[va])
+            body = localregs.finish(tr.translate_function(va, func_db[va]))
             gaps = [l.strip() for l in body.splitlines()
                     if l.strip().startswith(("/* TODO", "/* FPU:"))]
             if gaps:
