@@ -40,6 +40,7 @@ missing. Name the start-up movies, as above.
 | --- | --- |
 | Hang or crash at the second movie | The APU path. One physical address can mean low RAM or the contiguous window, and Bink's buffer at 0x0114A000 stood in for a voice at 0x8114A000; a voice trap raised more than one interrupt, and its handle changed before the ISR read it |
 | Start and A ignored, though `RECOMP_INPUT_LOG=1` showed the title reading them | It opens its pad without automatic polling and calls `XInputPoll`, which was not replaced and answered "not connected" |
+| The Hangar's helicopter and jet, the S-K-A-T-E letters, pick-ups, rails and wires missing | They are fixed-function draws through a vertex declaration with no program. Its layout was read from the shader object as XDK 4627 and later lay it out; on 3947 that gave no position, and about a fifth of a level's draws were skipped. The log said so (`skipped ... 168740 declaration shader`); `run_title.py` now does too |
 | Crash leaving the main menu | `RECOMP_SKIP_VIDEO=1`, above: the switch, not the title |
 
 ## Widescreen
@@ -63,7 +64,9 @@ The game steps once a frame and paces itself, so above 60 is frame
 interpolation (`frame-interpolation.md`). Levels are drawn in world space:
 view times projection at c117, a skater's two bones a draw at c96 and c99 in 3
 registers each. The camera moves up to about 130 units a frame; over 400 is a
-cut.
+cut. Objects (the helicopter, the letters, rails) are fixed-function draws
+through the same view times projection, exactly, with a world matrix each; the
+interpolation blends both, so they stay with the level.
 
 Measured in the Hangar in widescreen on a 24-core desktop with D3D11: the game
 held 60, and in each five seconds of play 293-300 of 300 in-between frames were

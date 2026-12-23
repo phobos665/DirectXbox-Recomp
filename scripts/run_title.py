@@ -14,7 +14,9 @@ protect UDATA saves: the mirror does. Without --keep-saves both are reset, so
 every run is a first boot.
 
 Extra NAME=VALUE arguments after -- are added to the environment. The last line
-printed is always "RUN_DONE ..."; wait for it before reading run.log.
+printed is always "RUN_DONE ..."; wait for it before reading run.log. The line
+before it says what the log holds that a glance at the frames can miss: draws
+that were skipped, calls that went nowhere, a crash.
 
 Windows only (junctions, tasklist). scripts/regress.py compares two commits;
 this is the loop for bringing one title up.
@@ -100,6 +102,19 @@ def already_running(exe):
     out = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {exe.name}"],
                          capture_output=True, text=True).stdout
     return exe.name.lower() in out.lower()
+
+
+def problems(text, code, seconds):
+    s = cm.summarise(text, code, seconds)
+    found = []
+    if s["draws_skipped"]:
+        found.append(f"{s['draws_skipped']} draws SKIPPED ({s['draws']} drawn): "
+                     "something is missing from the picture")
+    if s["icalls"]:
+        found.append(f"{s['icalls']} unresolved call target(s)")
+    if s["crashed"] or "[CRASH" in text:
+        found.append("a crash")
+    return "PROBLEMS: " + ("; ".join(found) or f"none in the log ({s['draws']} draws)")
 
 
 def main():
@@ -188,6 +203,7 @@ def main():
         sheet = contact_sheet(out / "frames")
         if sheet:
             print(sheet)
+    print(problems(log.read_text(errors="replace"), code if how == "exited" else 0, args.seconds))
     print(f"RUN_DONE {how} code={code} after {time.time() - start:.0f}s log={log}")
     return 0
 

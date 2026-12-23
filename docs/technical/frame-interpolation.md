@@ -106,6 +106,9 @@ the frame before on the same target, and every draw takes its camera's. A level
 clipped on the CPU sends different vertices every frame, and matched draw by draw
 its near pieces were drawn through the new camera among neighbours drawn through
 a blended one. Only the draws with affine matrices (skinned meshes) need a match.
+Fixed-function draws in perspective are blended as well: the view and projection
+they were given term by term, from the draw through the paired camera, and the
+world matrix as an affine one, from the matched draw.
 
 **Held frames.** A frame is not interpolated, and the display keeps N-1 until
 N as at 60, when it has no 3D, when less than 60% of its 3D primitives
