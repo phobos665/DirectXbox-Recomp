@@ -160,6 +160,9 @@ int  d3d8_vsh_is_projection_reg(int reg);
  * the projection's first register or -1, and a run of 4-register affine
  * matrices (count a multiple of 4; first -1 and count 0 for none). */
 void d3d8_vsh_interp_registers(int *projection, int *affine_first, int *affine_count);
+/* xbox_D3D8SetInterpWorldSpace: 1 when the projection register is the whole
+ * camera, the registers in an affine matrix (4 or 3), and the jump (0 none). */
+int d3d8_vsh_interp_world_space(int *affine_rows, float *jump);
 
 /**
  * The whole constant bank, as NV2A_VS_MAX_CONSTANTS float4 registers laid out
@@ -281,7 +284,7 @@ float d3d8_vsh_hor_plus_for_draw(void);
 /* Of the 4-register groups from c[first] (count registers), which the
  * bound program reads: bit g for c[first+4g..first+4g+3]. A program that
  * indexes through a0 is taken to read them all. */
-uint32_t d3d8_vsh_bound_reads(int first, int count);
+uint32_t d3d8_vsh_bound_reads(int first, int count, int rows);
 
 /* The input register the bound program copies oPos from, or -1; and where
  * a register sits in the vertex, per that program's own declaration.

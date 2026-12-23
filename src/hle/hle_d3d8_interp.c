@@ -122,6 +122,11 @@ typedef struct {
 static int        g_multiple;                    /* frames shown a frame drawn; <2 off */
 static int        g_on;
 static int        g_proj = -1, g_aff_first = -1, g_aff_count, g_nregs, g_groups;
+/* A title that draws in world space (xbox_D3D8SetInterpWorldSpace): g_proj is
+ * view times projection, and moving further than g_jump in a frame is a cut. */
+static int        g_world, g_rows = 4;
+static float      g_jump;
+static double     g_move_max;                    /* the camera, in one frame */
 static InterpList g_list[2];
 static int        g_cur;                         /* the list being kept */
 static Prepared  *g_prep;                        /* g_groups a draw of the current list */
@@ -232,9 +237,10 @@ void hle_d3d8_interp_draw(void (*fn)(const void *arg), const void *arg, size_t s
      * holds whatever was last put there, and may jump about. Asked now,
      * while the draw's program is the one bound. */
     l->draws[l->ndraws].reads_proj =
-        key->uses_proj && g_proj >= 0 && (d3d8_vsh_bound_reads(g_proj, 4) & 1u);
+        key->uses_proj && g_proj >= 0 && (d3d8_vsh_bound_reads(g_proj, 4, 4) & 1u);
     l->draws[l->ndraws].groups =
-        key->uses_proj && g_aff_count ? d3d8_vsh_bound_reads(g_aff_first, g_aff_count) : 0;
+        key->uses_proj && g_aff_count ?
+            d3d8_vsh_bound_reads(g_aff_first, g_aff_count, g_rows) : 0;
     r = l->regs + (size_t)l->ndraws * (size_t)g_nregs * 4;
     if (g_proj >= 0) {
         memcpy(r, c + g_proj * 4, 16 * sizeof(float));
@@ -552,7 +558,8 @@ static void prepare_group(Prepared *p, const float *a, const float *b, int *cut)
     dt = sqrt((p->tb[0] - p->ta[0]) * (p->tb[0] - p->ta[0]) +
               (p->tb[1] - p->ta[1]) * (p->tb[1] - p->ta[1]) +
               (p->tb[2] - p->ta[2]) * (p->tb[2] - p->ta[2]));
-    if (dot < MAX_TURN_COS || dt > MAX_MOVE * fmax(da, db) + 1e-3) {
+    if (dot < MAX_TURN_COS ||
+        dt > (g_jump > 0.0f ? (double)g_jump : MAX_MOVE * fmax(da, db) + 1e-3)) {
         *cut = 1;                                /* a jump, not motion */
         return;
     }
@@ -585,6 +592,69 @@ static void blend_group(const Prepared *p, double a, float *out)
     out[13] = 0.0f;
     out[14] = 0.0f;
     out[15] = 1.0f;
+}
+
+/* A matrix as 4 rows, whichever way the title loads it. */
+static const float *four_rows(const float *m, float out[16])
+{
+    if (g_rows == 4)
+        return m;
+    memcpy(out, m, 12 * sizeof(float));
+    out[12] = out[13] = out[14] = 0.0f;
+    out[15] = 1.0f;
+    return out;
+}
+
+/* Where a view-projection's camera is: the point its x, y and w rows all send
+ * to 0. FALSE when they do not meet in one, as with an orthographic one. */
+static int camera_at(const float *m, double out[3])
+{
+    const float *r[3];
+    double a[9], b[9], d;
+    int i, k;
+
+    r[0] = m;
+    r[1] = m + 4;
+    r[2] = m + 12;
+    for (i = 0; i < 3; i++)
+        for (k = 0; k < 3; k++)
+            a[i * 3 + k] = r[i][k];
+    d = det3(a);
+    if (fabs(d) < 1e-12)
+        return 0;
+    for (k = 0; k < 3; k++) {
+        memcpy(b, a, sizeof b);
+        for (i = 0; i < 3; i++)
+            b[i * 3 + k] = -(double)r[i][3];
+        out[k] = det3(b) / d;
+    }
+    return 1;
+}
+
+/* Whether the camera moved from a to b, or was put somewhere else. Between
+ * the frames of a motion the rows are close enough to blend as they are: over
+ * a turn of 3 degrees that is out by 0.03% in size, for every draw alike. */
+static int camera_cut(const float *a, const float *b)
+{
+    double pa[3], pb[3], la, lb, dot, d2 = 0.0;
+    int ca = camera_at(a, pa), cb = camera_at(b, pb), i;
+
+    if (ca != cb)
+        return 1;
+    if (!ca)
+        return memcmp(a + 12, b + 12, 4 * sizeof(float)) != 0;
+    dot = (double)a[12] * b[12] + (double)a[13] * b[13] + (double)a[14] * b[14];
+    la = (double)a[12] * a[12] + (double)a[13] * a[13] + (double)a[14] * a[14];
+    lb = (double)b[12] * b[12] + (double)b[13] * b[13] + (double)b[14] * b[14];
+    if (dot < 0.70710678 * sqrt(la * lb))
+        return 1;                                /* turned over 45 degrees */
+    for (i = 0; i < 3; i++)
+        d2 += (pb[i] - pa[i]) * (pb[i] - pa[i]);
+    if (g_jump > 0.0f && d2 > (double)g_jump * g_jump)
+        return 1;
+    if (d2 > g_move_max * g_move_max)
+        g_move_max = sqrt(d2);
+    return 0;
 }
 
 static const float *regs_of(const InterpList *l, int i)
@@ -635,9 +705,14 @@ static int prepare_frame(void)
         {
             const float *a = regs_of(prev, d->match) + (g_proj >= 0 ? 16 : 0);
             const float *b = regs_of(cur, i) + (g_proj >= 0 ? 16 : 0);
+            if (g_world && d->reads_proj && camera_cut(regs_of(prev, d->match), regs_of(cur, i)))
+                d->cut = 1;
             for (g = 0; g < g_groups; g++) {
+                float ta[16], tb[16];
                 if ((d->groups >> g) & 1u)
-                    prepare_group(&g_prep[i * g_groups + g], a + g * 16, b + g * 16, &d->cut);
+                    prepare_group(&g_prep[i * g_groups + g],
+                                  four_rows(a + g * g_rows * 4, ta),
+                                  four_rows(b + g * g_rows * 4, tb), &d->cut);
                 else
                     g_prep[i * g_groups + g].ok = 0;
             }
@@ -700,16 +775,22 @@ static void set_draw_registers(int i, double a)
 
         if (g_proj >= 0) {
             /* The same kind of projection both sides (the last row says
-             * perspective or not), or it is a change of view, not motion. */
-            if (d->reads_proj && memcmp(pa + 12, b + 12, 4 * sizeof(float)) == 0)
+             * perspective or not), or it is a change of view, not motion.
+             * With the view in it the last row turns too: camera_cut has
+             * looked at those. */
+            if (d->reads_proj &&
+                (g_world || memcmp(pa + 12, b + 12, 4 * sizeof(float)) == 0))
                 for (k = 0; k < 16; k++)
                     o[k] = (float)((1.0 - a) * pa[k] + a * b[k]);
             o += 16;
         }
         for (g = 0; g < g_groups; g++) {
             const Prepared *p = &g_prep[i * g_groups + g];
-            if (p->ok)
-                blend_group(p, a, o + g * 16);
+            if (p->ok) {
+                float m[16];
+                blend_group(p, a, m);
+                memcpy(o + g * g_rows * 4, m, (size_t)g_rows * 4 * sizeof(float));
+            }
         }
     }
     if (g_proj >= 0) {
@@ -856,17 +937,22 @@ static long long gate_idle(long long now, long long release)
  * what was kept, since its draws carry the old ones. */
 static void follow_registers(void)
 {
-    int proj, first, count;
+    int proj, first, count, rows, world;
+    float jump;
 
     d3d8_vsh_interp_registers(&proj, &first, &count);
+    world = d3d8_vsh_interp_world_space(&rows, &jump);
     if (count > INTERP_MAX_AFFINE)
-        count = INTERP_MAX_AFFINE;
-    if (proj == g_proj && first == g_aff_first && count == g_aff_count && g_nregs)
+        count = INTERP_MAX_AFFINE - INTERP_MAX_AFFINE % rows;
+    g_jump = jump;
+    if (world == g_world && rows == g_rows && proj == g_proj && first == g_aff_first && count == g_aff_count && g_nregs)
         return;
     g_proj = proj;
     g_aff_first = first;
     g_aff_count = count;
-    g_groups = count / 4;
+    g_world = world;
+    g_rows = rows;
+    g_groups = count / rows;
     g_nregs = (proj >= 0 ? 4 : 0) + count;
     list_retire(&g_list[0]);
     list_retire(&g_list[1]);
@@ -880,9 +966,10 @@ static void follow_registers(void)
             g_list[i].cap_draws = 0;
         }
     }
-    fprintf(stderr, "[INTERP] blending c%d-c%d as the projection, %s%d affine "
-            "matrices from c%d\n", proj, proj + 3, proj < 0 ? "(none) " : "",
-            g_groups, first);
+    fprintf(stderr, "[INTERP] blending c%d-c%d as the %s, %s%d affine "
+            "matrices of %d rows from c%d\n", proj, proj + 3,
+            world ? "view and projection" : "projection", proj < 0 ? "(none) " : "",
+            g_groups, rows, first);
     fflush(stderr);
 }
 
@@ -973,7 +1060,11 @@ void hle_d3d8_interp_report(void)
             g_redraws ? g_off_ms_sum / (double)g_redraws : 0.0, g_off_ms_max,
             g_redraws ? g_alpha_sum / (double)g_redraws : 0.0,
             g_on ? "" : " (off)");
+    if (g_world)
+        fprintf(stderr, "[INTERP]   the camera moved up to %.4g units in a frame (over "
+                "%.4g is a cut)\n", g_move_max, (double)g_jump);
     fflush(stderr);
+    g_move_max = 0.0;
     g_frames = g_shown = g_late = g_held_2d = g_held_match = g_held_cut = 0;
     g_held_other = 0;
     g_matched_sum = g_redraw_ms_sum = g_redraw_ms_max = 0.0;
