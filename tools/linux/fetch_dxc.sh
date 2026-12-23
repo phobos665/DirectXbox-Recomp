@@ -12,7 +12,8 @@
 # library. No sudo; nothing outside third_party/dxc is touched.
 set -euo pipefail
 
-TAG="${1:-v1.9.2609}"
+PINNED=v1.9.2609
+TAG="${1:-$PINNED}"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 DEST="$ROOT/third_party/dxc"
 API="https://api.github.com/repos/microsoft/DirectXShaderCompiler/releases/tags/$TAG"
@@ -23,8 +24,15 @@ case "$(uname -m)" in
        exit 1 ;;
 esac
 
-url=$(curl -fsSL "$API" | grep -o '"browser_download_url": *"[^"]*linux_dxc[^"]*\.tar\.gz"' |
-      sed 's/.*"\(https[^"]*\)"/\1/' | head -1)
+# The default release's file is named here, since asking for it goes through
+# GitHub's API, which turns away (403) a shared address that has asked too
+# often: CI's runners, regularly.
+if [ "$TAG" = "$PINNED" ]; then
+    url="https://github.com/microsoft/DirectXShaderCompiler/releases/download/$PINNED/linux_dxc_2026_09_28.x86_x64.tar.gz"
+else
+    url=$(curl -fsSL "$API" | grep -o '"browser_download_url": *"[^"]*linux_dxc[^"]*\.tar\.gz"' |
+          sed 's/.*"\(https[^"]*\)"/\1/' | head -1)
+fi
 if [ -z "$url" ]; then
     echo "fetch_dxc.sh: no Linux tarball in DXC release $TAG" >&2
     exit 1
