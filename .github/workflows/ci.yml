@@ -76,7 +76,7 @@ jobs:
       - name: Fetch DXC headers
         continue-on-error: true
         run: |
-          git clone --depth 1 --filter=blob:none --sparse \
+          git clone --depth 1 --branch v1.9.2609 --filter=blob:none --sparse \
             https://github.com/microsoft/DirectXShaderCompiler.git "$RUNNER_TEMP/dxc"
           git -C "$RUNNER_TEMP/dxc" sparse-checkout set include/dxc
           mkdir -p third_party/dxc/inc
@@ -135,7 +135,7 @@ jobs:
       - name: Fetch DXC headers
         continue-on-error: true
         run: |
-          git clone --depth 1 --filter=blob:none --sparse \
+          git clone --depth 1 --branch v1.9.2609 --filter=blob:none --sparse \
             https://github.com/microsoft/DirectXShaderCompiler.git "$RUNNER_TEMP/dxc"
           git -C "$RUNNER_TEMP/dxc" sparse-checkout set include/dxc
           mkdir -p third_party/dxc/inc
