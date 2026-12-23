@@ -322,7 +322,8 @@ MARKERS = {
 }
 
 DRAW_RE = re.compile(
-    r"draws: (\d+) UP \+ (\d+) indexed UP \+ (\d+) buffer \+ (\d+) indexed buffer drawn; "
+    r"draws: (\d+) UP \+ (\d+) indexed UP \+ (\d+) buffer \+ (\d+) indexed buffer drawn"
+    r"(?: \(\d+ of them fixed function by declaration\))?; "
     r"skipped (\d+) program without layout, (\d+) declaration shader, (\d+) unknown "
     r"shader, (\d+) stride, (\d+) primitive, (\d+) failed")
 

@@ -74,7 +74,7 @@ REGRESS = GAMES / "_regress"
 MIRROR = REGRESS / "mirror"
 SIDES = ("base", "change")
 
-DEFAULT_TITLES = ["timesplitters2", "futureperfect", "outrun2", "black",
+DEFAULT_TITLES = ["timesplitters2", "blinx", "futureperfect", "outrun2", "black",
                   "mvc2", "mkda", "burnout2"]
 
 # Third-party trees a title build needs. Submodules and the two unpacked
@@ -94,7 +94,15 @@ STAGE_PATHS = {
 # Launcher settings back to defaults (recomp_config_lookup: the env wins).
 PIN_ENV = {"RECOMP_RES_SCALE": "1", "RECOMP_ANISO": "1", "RECOMP_WIDESCREEN": "0",
            "RECOMP_FPS_OVERLAY": "0", "RECOMP_FRAME_INTERP": "0", "RECOMP_VRR": "0",
-           "RECOMP_FULLSCREEN": "0", "RECOMP_MUTE": "1"}
+           "RECOMP_FULLSCREEN": "0", "RECOMP_MUTE": "1",
+           # Never in front: a pass runs for minutes while someone is at the
+           # machine, and on Windows each title took the focus as it started.
+           "RECOMP_WINDOW_BACKGROUND": "1"}
+# The idle run's input script: nothing for an hour. With no script at all a
+# pad left connected is read by the background window too -- a resting
+# stick's drift walks a front end -- and the two sides stop being the same
+# run. A script owns the pad (input_host.c, seq_owns_pad).
+IDLE_INPUT_SEQ = "3600000:back"
 # OutRun 2 hangs at the AM2 logo on several cores without this.
 TITLE_ENV = {"outrun2": {"RECOMP_GUEST_ONE_CPU": "1"}}
 
@@ -249,8 +257,13 @@ def build(wt, name, prefix=()):
     with open(logs / "build.log", "w", encoding="utf-8", errors="replace") as f:
         if not (bdir / "CMakeCache.txt").is_file():
             if os.name == "nt":
-                cfg = [cmake, "-S", str(project), "-B", str(bdir),
-                       "-G", "Visual Studio 16 2019", "-A", "x64"]
+                # Whichever Visual Studio is installed: CMake picks the
+                # newest it finds, and CMAKE_GENERATOR in the environment
+                # overrides that. This named "Visual Studio 16 2019", and on
+                # a machine with only 2022 every configure failed.
+                cfg = [cmake, "-S", str(project), "-B", str(bdir)]
+                if not os.environ.get("CMAKE_GENERATOR"):
+                    cfg += ["-A", "x64"]
             else:
                 cfg = cm.configure_cmd(project)
             rc = subprocess.run([*prefix, *cfg],
@@ -325,7 +338,8 @@ def run_once(side, wt, t, mode, seconds, out_root, run_lock=None):
             "exe": cm.title_exe(wt / "titles" / name, name),
             "game_dir": MIRROR / t["game_dir"].name, "fresh_saves": False,
             "run_lock": run_lock,
-            "input_seq": cm.default_input_seq(seconds) if mode == "driven" else None}
+            "input_seq": (t.get("route") or cm.default_input_seq(seconds))
+                         if mode == "driven" else IDLE_INPUT_SEQ}
     s = cm.run_title(spec, seconds, out_dir, env)
     text = (out_dir / f"{name}.err").read_text(encoding="utf-8", errors="replace") \
         if (out_dir / f"{name}.err").is_file() else ""
@@ -359,6 +373,34 @@ def audio_worse(b, c):
     return c["refused"] > 0 and b["refused"] == 0
 
 
+def skipped_share(s):
+    """The part of a run's draws the renderer skipped, 0-1."""
+    total = s["draws"] + s["draws_skipped"]
+    return s["draws_skipped"] / total if total else 0.0
+
+
+def worse_reasons(b, c):
+    """Why the change's run is worse than the base's; empty when it is not.
+
+    The margins are there for run-to-run noise: the two sides never present
+    exactly the same frames. A frame rate is compared only when both sides
+    have one, and a fall has to be a fifth, because titles run side by side."""
+    why = []
+    if c["crashed"] and not b["crashed"]:
+        why.append("crashed")
+    elif cm.verdict_rank(c["verdict"]) < cm.verdict_rank(b["verdict"]):
+        why.append(f"{b['verdict']} -> {c['verdict']}")
+    if c["unresolved"] and not b["unresolved"]:
+        why.append("unresolved calls")
+    if skipped_share(c) > skipped_share(b) + 0.01:
+        why.append(f"skipped draws {skipped_share(b):.1%} -> {skipped_share(c):.1%}")
+    if b["fps"] and c["fps"] and c["fps"] < b["fps"] * 0.8:
+        why.append(f"fps {b['fps']} -> {c['fps']}")
+    if audio_worse(b.get("audio"), c.get("audio")):
+        why.append("audio")
+    return why
+
+
 def run_title_chain(t, sides, seconds, out_root, run_lock=None):
     """One driven and one idle run per side, alternating sides."""
     res = {}
@@ -371,18 +413,36 @@ def run_title_chain(t, sides, seconds, out_root, run_lock=None):
     return t["name"], res
 
 
+def bmp_diff(x, y):
+    """Mean |difference| (0-255) of two captures, sampled; None if they are
+    not the same size."""
+    bx, by = x.read_bytes()[54:], y.read_bytes()[54:]
+    if len(bx) != len(by) or not bx:
+        return None
+    sx, sy = bx[::97], by[::97]
+    return round(sum(abs(p - q) for p, q in zip(sx, sy)) / len(sx), 1)
+
+
 def frame_diff(a_dir, b_dir, name):
-    """Mean |difference| (0-255) of the numbered captures, pairwise by index."""
+    """The numbered captures, the first few seconds, pairwise by index."""
     a = sorted(Path(a_dir).glob(f"{name}[0-9]*.bmp"))
     b = sorted(Path(b_dir).glob(f"{name}[0-9]*.bmp"))
+    return [bmp_diff(x, y) for x, y in zip(a, b)]
+
+
+def late_frame_diff(a_dir, b_dir, name):
+    """The rolling captures, where each run ended up (<name>_s<swap>.bmp).
+
+    The two sides do not present the same swap at the same moment, so a late
+    frame of the change is held against every late frame of the base and its
+    nearest is what counts. Large everywhere means the runs ended in
+    different places, or that the place is drawn differently: look at them."""
+    a = sorted(Path(a_dir).glob(f"{name}_s*.bmp"))
+    b = sorted(Path(b_dir).glob(f"{name}_s*.bmp"))
     out = []
-    for x, y in zip(a, b):
-        bx, by = x.read_bytes()[54:], y.read_bytes()[54:]
-        if len(bx) != len(by) or not bx:
-            out.append(None)
-            continue
-        sx, sy = bx[::97], by[::97]
-        out.append(round(sum(abs(p - q) for p, q in zip(sx, sy)) / len(sx), 1))
+    for y in b:
+        d = [v for v in (bmp_diff(x, y) for x in a) if v is not None]
+        out.append(min(d) if d else None)
     return out
 
 
@@ -395,6 +455,10 @@ def main():
     ap.add_argument("--base", default="origin/main", help="what to compare against")
     ap.add_argument("--titles", default=",".join(DEFAULT_TITLES))
     ap.add_argument("--seconds", type=int, default=70)
+    ap.add_argument("--route", action="append", default=[], metavar="TITLE=SEQ",
+                    help="the driven run's RECOMP_INPUT_SEQ for one title, in place of "
+                         "the same start and A presses for all; repeat per title, and "
+                         "make --seconds long enough for it")
     ap.add_argument("--force-lift", action="store_true",
                     help="full lift on both sides, ignoring the stamps")
     ap.add_argument("--no-run", action="store_true", help="lift and build only")
@@ -418,6 +482,12 @@ def main():
     for t in titles:                       # game data lives in the main checkout
         t["game_dir"] = GAMES / t["game"] if t["game"] else None
     titles = [t for t in titles if t["game_dir"] and t["game_dir"].is_dir()]
+    routes = dict(r.split("=", 1) for r in args.route)
+    unknown = sorted(set(routes) - {t["name"] for t in titles})
+    if unknown:
+        sys.exit(f"--route names a title that is not being run: {', '.join(unknown)}")
+    for t in titles:
+        t["route"] = routes.get(t["name"])
     missing = sorted(set(wanted) - {t["name"] for t in titles})
     if missing:
         log(f"skipped (no project or no game folder): {', '.join(missing)}")
@@ -432,6 +502,11 @@ def main():
     log(f"{len(changed.splitlines())} files differ between the sides")
 
     timings = {}
+    # Titles a side could not lift or build, with the log that says why. They
+    # are not run: there is no executable, or a stale one from another commit,
+    # and a run of either compares nothing. The pass used to carry on, find no
+    # frames on either side, and report that no title was worse.
+    unbuilt = {}
     for t in titles:
         for side in SIDES:
             wt, sha = sides[side], shas[side]
@@ -442,13 +517,24 @@ def main():
                 if rc:
                     log(f"{side} {t['name']}: lift from {stage} FAILED "
                         f"(see {work_dir(wt, t['name']) / 'lift.log'})")
+                    unbuilt.setdefault(t["name"], []).append(
+                        f"{side} lift ({work_dir(wt, t['name']) / 'lift.log'})")
                     continue
             rc, bt = build(wt, t["name"], prefix)
             timings[(side, t["name"])] = (stage, lt, bt, rc)
             log(f"{side} {t['name']}: lift {'from ' + stage if stage else 'none'}"
                 f" {lt:.0f}s, build {bt:.0f}s{' FAILED' if rc else ''}")
+            if rc:
+                unbuilt.setdefault(t["name"], []).append(
+                    f"{side} build ({work_dir(wt, t['name']) / 'build.log'})")
+    not_built = "; ".join(f"{n}: {', '.join(w)}" for n, w in unbuilt.items())
     if args.no_run:
+        if unbuilt:
+            sys.exit("not built: " + not_built)
         return
+    titles = [t for t in titles if t["name"] not in unbuilt]
+    if not titles:
+        sys.exit("nothing to run, not built: " + not_built)
 
     check_nobody_playing(args.run_lock,
                          "A title started while building -- someone is playing. Not running.")
@@ -470,44 +556,70 @@ def main():
 
     lines = [f"# Regression: {args.change} ({shas['change'][:9]}) vs {args.base} "
              f"({shas['base'][:9]})", "",
-             "| title | mode | side | verdict | swaps | fps | lit | motion | crashed | unresolved "
-             "| audio |",
-             "|---|---|---|---|---|---|---|---|---|---|---|"]
+             "| title | mode | side | verdict | swaps | fps | draws | skipped | lit | motion | "
+             "crashed | unresolved | audio |",
+             "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     worse = []
+    # Runs in which neither side presented a frame. That is not "no worse":
+    # nothing was compared, and the base being broken already is itself the
+    # finding (BLiNX on Windows, Oct 2026: both sides hung before their first
+    # frame, and the pass read as clean).
+    blind = []
     for name, res in results.items():
         for mode in ("driven", "idle"):
             b, c = res[("base", mode)], res[("change", mode)]
+            if not b["swaps"] and not c["swaps"]:
+                blind.append(f"{name} {mode}")
             for side, s in (("base", b), ("change", c)):
                 lines.append(f"| {name} | {mode} | {side} | {s['verdict']} | {s['swaps']} | "
-                             f"{s['fps']} | {s['lit']} | {s['motion']} | "
+                             f"{s['fps']} | {s['draws']} | {s['draws_skipped']} | {s['lit']} | "
+                             f"{s['motion']} | "
                              f"{'yes ' + str(s['exit']) if s['crashed'] else 'no'} | "
                              f"{' '.join(s['unresolved']) or '-'} | "
                              f"{cm.audio_cell(s.get('audio'))} |")
                 if not s["saves_isolated"]:
                     log(f"WARNING {name} {side} {mode}: no [PATH] line naming its own save "
                         f"dir -- this build may have used the player's saves")
-            if (c["crashed"] and not b["crashed"]) or (b["swaps"] and not c["swaps"]) \
-                    or (c["unresolved"] and not b["unresolved"]) \
-                    or audio_worse(b.get("audio"), c.get("audio")):
-                worse.append(f"{name} {mode}")
+            why = worse_reasons(b, c)
+            if why:
+                worse.append(f"{name} {mode} ({', '.join(why)})")
     lines += ["", "Frame difference by capture index (mean |diff| 0-255; timing shifts "
               "show as isolated spikes, a rendering change as a run of them):", ""]
     for name, res in results.items():
         for mode in ("driven", "idle"):
             d = frame_diff(res[("base", mode)]["frames"], res[("change", mode)]["frames"], name)
             lines.append(f"- {name} {mode}: {' '.join('-' if x is None else str(x) for x in d)}")
+    lines += ["", "The last frames of each run, each against the nearest of the base's (large "
+              "throughout: the runs ended in different places, or it is drawn differently):", ""]
+    for name, res in results.items():
+        for mode in ("driven", "idle"):
+            d = late_frame_diff(res[("base", mode)]["frames"], res[("change", mode)]["frames"],
+                                name)
+            lines.append(f"- {name} {mode}: {' '.join('-' if x is None else str(x) for x in d)}")
     lines += ["", "Build: " + ", ".join(
         f"{s} {n} {'from ' + st if st else 'no lift'} {lt:.0f}+{bt:.0f}s"
         for (s, n), (st, lt, bt, _rc) in timings.items())]
-    lines += ["", ("**Worse on:** " + ", ".join(worse)) if worse else
-              "No title is worse on crashes, swaps, unresolved calls or audio "
-              "(one run per side and mode cannot see an intermittent fault)."]
+    compared = len(results) * 2 - len(blind)
+    if worse:
+        lines += ["", "**Worse on:** " + "; ".join(worse)]
+    elif compared:
+        lines += ["", f"No title is worse on crashes, verdict, unresolved calls, skipped "
+                      f"draws, frame rate or audio in the {compared} comparison(s) that drew "
+                      f"frames (one run per side and mode cannot see an intermittent fault)."]
+    if blind:
+        lines += ["", "**Not compared, no frames on either side:** " + ", ".join(blind) +
+                  ". The base does not draw either, so this pass says nothing about them."]
+    if unbuilt:
+        lines += ["", "**Not compared, not built:** " + not_built]
     report = "\n".join(lines)
     (out_root / "report.md").write_text(report, encoding="utf-8")
     (out_root / "results.json").write_text(json.dumps(
         {n: {f"{k[0]}-{k[1]}": v for k, v in r.items()} for n, r in results.items()},
         indent=1, default=str), encoding="utf-8")
     print(report)
+    # A pass that could not compare everything it was asked to has not passed.
+    if worse or blind or unbuilt:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

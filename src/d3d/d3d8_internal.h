@@ -97,10 +97,29 @@ IDirect3DBaseTexture8 *d3d8_GetStageTexture(DWORD stage);
 const D3DMATRIX     *d3d8_GetTransform(D3DTRANSFORMSTATETYPE type);
 
 /* Lighting accessors (d3d8_device.c) */
+/* Unlocked pointer: only for the thread that sets the lights. */
 const D3DLIGHT8     *d3d8_GetLight(DWORD index);
+/* A copy of a light the title has set or enabled; FALSE for the others. */
+BOOL                 d3d8_CopyLight(DWORD index, D3DLIGHT8 *out);
 BOOL                 d3d8_GetLightEnable(DWORD index);
 const D3DMATERIAL8  *d3d8_GetMaterial(void);
+/* One past the highest light index the title has used (it grows). */
 UINT                 d3d8_GetNumLights(void);
+/* The first max enabled lights' definitions, lowest index first, copied
+ * under one lock; returns how many. */
+UINT                 d3d8_CopyEnabledLights(D3DLIGHT8 *out, UINT max);
+/* fn for every light set or enabled, ascending, with its definition and
+ * enable, under one hold of the light lock: fn must not call the light
+ * accessors. */
+void                 d3d8_ForEachLight(void (*fn)(DWORD index, const D3DLIGHT8 *light,
+                                                  BOOL enabled, void *ctx), void *ctx);
+/* The first light set or enabled at *index or above, into *index; FALSE
+ * when there is none. d3d8_CopyLight fails for the others. */
+BOOL                 d3d8_NextLight(DWORD *index);
+/* Every used light forgotten (data and enable), as before the first; off
+ * (may be NULL) is first called for each light that was on, under the
+ * light lock, so it must not call the light accessors. */
+void                 d3d8_ResetLights(void (*off)(DWORD index));
 DWORD                d3d8_GetCurrentFVF(void);
 
 /* How many vertices DrawPrimitiveUP reads from the caller, and how many

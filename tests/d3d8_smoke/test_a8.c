@@ -39,6 +39,7 @@ const D3DLIGHT8 *d3d8_GetLight(DWORD index) { (void)index; return NULL; }
 BOOL d3d8_GetLightEnable(DWORD index) { (void)index; return FALSE; }
 const D3DMATERIAL8 *d3d8_GetMaterial(void) { return NULL; }
 UINT d3d8_GetNumLights(void) { return 0; }
+UINT d3d8_CopyEnabledLights(D3DLIGHT8 *out, UINT max) { (void)out; (void)max; return 0; }
 int  d3d8_vsh_bound_uses_projection(void) { return 1; }
 int  d3d8_vsh_bound_projection_is_ortho(void) { return 0; }
 float d3d8_vsh_hor_plus_for_draw(void) { return 1.0f; }
