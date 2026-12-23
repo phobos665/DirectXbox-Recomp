@@ -65,6 +65,11 @@ view times projection at c117, a skater's two bones a draw at c96 and c99 in 3
 registers each. The camera moves up to about 130 units a frame; over 400 is a
 cut.
 
+Measured in the Hangar in widescreen on a 24-core desktop with D3D11: the game
+held 60, and in each five seconds of play 293-300 of 300 in-between frames were
+shown at 2x, 564-596 of 600 at 3x and 857-894 of 900 at 4x, for 0.2-0.8 ms a
+redraw. The rest were late or either side of a camera cut.
+
 ## Vertex programs
 
 `shaders/*.xvu` are plain NV2A microcode. The registers they share: world
