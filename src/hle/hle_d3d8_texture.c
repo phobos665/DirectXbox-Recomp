@@ -44,6 +44,7 @@
 
 #include "d3d8_xbox.h"
 #include "d3d8_internal.h"
+#include "d3d8_swizzle.h"
 #include "hle_d3d8_record.h"
 
 /* Reads a RECOMP_* switch; see xbox_memory_layout.h. Declared here rather than
@@ -68,7 +69,12 @@ int hle_d3d8_trace_on(void);
 #define COMMON_TYPE_SURFACE  0x00050000u
 #define FORMAT_CUBEMAP       0x00000004u
 #define XFMT_P8              0x0B
-#define TEXTURE_CACHE        512     /* kept, evicting; see cache_slot */
+/* Entries kept, evicting; see cache_slot. Entries, not memory: tex_budget()
+ * is what limits memory. At 512 Medal of Honor: Frontline's first level, which
+ * binds more distinct textures than that over a few seconds, kept the cache
+ * full at 20 MB of a 256 MB budget and released 17,630 textures for a slot in
+ * 110 s, each of them created and uploaded again. */
+#define TEXTURE_CACHE        2048
 #define TEXTURE_CACHE_MAX    4096    /* grown to only by a frame that binds more */
 #define FB_SCREEN            1
 #define FB_DEPTH             2
@@ -98,6 +104,7 @@ typedef struct {
      * this is the checksum of that palette (0: not known, bake again). */
     int                p8;
     uint32_t           pal_sum;
+    uint32_t           pal_addr;        /* where that palette was */
     /* What this entry counts against the texture budget: set only for an
      * entry uploaded from guest texels, which can be rebuilt from them, and
      * 0 for everything the host drew (render targets, the frame buffer). */
@@ -159,7 +166,7 @@ static texture_entry *g_bound_entry[MAX_STAGES];
  * the checksum of what the host stage palette holds (0: not known). */
 static uint32_t g_pal_data[MAX_STAGES];
 static uint32_t g_pal_sum[MAX_STAGES];
-static unsigned long g_pal_variants, g_pal_switches, g_pal_rebakes, g_pal_first;
+static unsigned long g_pal_variants, g_pal_switches, g_pal_rebakes, g_pal_first, g_pal_animated;
 static unsigned long g_midframe_changes;
 /* Re-uploads of a texture still bound from an earlier frame (refresh_bound). */
 static unsigned long g_held_refreshes;
@@ -190,6 +197,21 @@ static uint32_t level_dim(uint32_t d, uint32_t level)
 static uint32_t level_rows(uint32_t fmt, uint32_t h)
 {
     return d3d8_format_is_compressed((D3DFORMAT)fmt) ? (h + 3) / 4 : h;
+}
+
+/* A DXT texture whose top level is not a multiple of 4 each way. D3D11 refuses
+ * a block-compressed texture like that outright, so it never reached the host:
+ * Medal of Honor: Frontline binds a 2x2 DXT1 in its levels, and every bind
+ * retried the create, which failed inside D3D11 with a first-chance C++
+ * exception -- 3,204 of them in two minutes, each one a stack dump in the log.
+ * Rounding the host texture up to 4x4 would be wrong, since the title samples
+ * the whole 0..1 range of a 2x2 one. So these are decoded on the CPU into
+ * LIN_A8R8G8B8 at upload instead (decode_upload). Lower levels of a texture
+ * whose top level is a multiple of 4 are fine as they are. */
+static int decode_on_cpu(const texture_layout *t)
+{
+    return d3d8_format_dxt_block_bytes(t->fmt) != 0 &&
+           ((t->width | t->height) & 3u) != 0;
 }
 
 /* Reads the guest pixel container. 0 with a skip counter bumped if the
@@ -321,9 +343,16 @@ static int read_layout(uint32_t va, texture_layout *t)
      * (sar branches, a memcpy jump-table arm, CF after repe cmpsb). With
      * those fixed, MvC2 runs clean with P8 on and draws its character select
      * fully textured, where with it off the screen stayed white. */
-    if (t->fmt == XFMT_P8 && !xbox_EnvSwitch("RECOMP_HLE_D3D8_P8", 1)) {
-        g_skip_format++;
-        return 0;
+    if (t->fmt == XFMT_P8) {
+        /* Read once: this runs on every P8 bind, and a getenv each time was
+         * 3.5% of Medal of Honor: Frontline's main thread in a level. */
+        static int p8_on = -1;
+        if (p8_on < 0)
+            p8_on = xbox_EnvSwitch("RECOMP_HLE_D3D8_P8", 1);
+        if (!p8_on) {
+            g_skip_format++;
+            return 0;
+        }
     }
     if (d3d8_format_bpp((D3DFORMAT)t->fmt) == 0) {
         /* Say which format, once each. The count alone says a title's textures
@@ -502,11 +531,39 @@ static int texels_changed(texture_entry *e, const texture_layout *t,
     return 1;
 }
 
+/* upload() for decode_on_cpu textures: every level decoded to ARGB, which is
+ * LIN_A8R8G8B8's layout. */
+static void decode_upload(IDirect3DTexture8 *host, const texture_layout *t)
+{
+    const uint8_t *src = (const uint8_t *)HLE_PTR(CONTIG_BASE + t->phys);
+    uint32_t l, x, y;
+
+    for (l = 0; l < t->levels; l++) {
+        uint32_t w = level_dim(t->width, l), h = level_dim(t->height, l);
+        D3DLOCKED_RECT lr;
+
+        if (FAILED(host_LockRect(host, l, &lr, NULL, 0)))
+            return;
+        for (y = 0; y < h; y++) {
+            uint32_t *row = (uint32_t *)((uint8_t *)lr.pBits + (size_t)y * (size_t)lr.Pitch);
+            for (x = 0; x < w; x++)
+                if (!d3d8_dxt_decode_texel(src, t->fmt, x, y, w, &row[x]))
+                    row[x] = 0;
+        }
+        host_UnlockRect(host, l);
+        src += (size_t)d3d8_row_pitch((D3DFORMAT)t->fmt, w) * level_rows(t->fmt, h);
+    }
+}
+
 static void upload(IDirect3DTexture8 *host, const texture_layout *t)
 {
     const uint8_t *src = (const uint8_t *)HLE_PTR(CONTIG_BASE + t->phys);
     uint32_t l, y;
 
+    if (decode_on_cpu(t)) {
+        decode_upload(host, t);
+        return;
+    }
     for (l = 0; l < t->levels; l++) {
         uint32_t w = level_dim(t->width, l), h = level_dim(t->height, l);
         uint32_t pitch = d3d8_row_pitch((D3DFORMAT)t->fmt, w);
@@ -1069,7 +1126,8 @@ static IDirect3DTexture8 *host_texture(IDirect3DDevice8 *dev, uint32_t va)
     if (!e)
         return NULL;
     if (FAILED(host_CreateTexture(dev, t.width, t.height, t.levels, 0,
-                                  (D3DFORMAT)t.fmt, D3DPOOL_MANAGED, &e->host)) ||
+                                  decode_on_cpu(&t) ? D3DFMT_LIN_A8R8G8B8 : (D3DFORMAT)t.fmt,
+                                  D3DPOOL_MANAGED, &e->host)) ||
         !e->host) {
         memset(e, 0, sizeof *e);
         g_skip_create++;
@@ -1115,6 +1173,29 @@ static uint32_t palette_sum(uint32_t phys)
     return h ? h : 1u;
 }
 
+/* palette_sum of a stage's current palette, hashed again only when its bytes
+ * differ from the copy kept here. sync_palette runs before every draw for
+ * every stage with a P8 texture, and the byte-at-a-time hash was 8.2% of
+ * Medal of Honor: Frontline's main thread in a level, where a 1 KB memcmp
+ * against the last palette costs a few dozen nanoseconds. Same answer as
+ * palette_sum every time, in-place edits to a palette included. */
+static uint32_t stage_palette_sum(uint32_t stage)
+{
+    static struct { uint32_t phys, sum; uint8_t bytes[1024]; } c[MAX_STAGES];
+    uint32_t phys = g_pal_data[stage];
+    const uint8_t *p;
+
+    if (!phys)
+        return GREY_RAMP_SUM;
+    p = (const uint8_t *)HLE_PTR(CONTIG_BASE + phys);
+    if (c[stage].sum && c[stage].phys == phys && memcmp(c[stage].bytes, p, 1024u) == 0)
+        return c[stage].sum;
+    c[stage].phys = phys;
+    memcpy(c[stage].bytes, p, 1024u);
+    c[stage].sum = palette_sum(phys);
+    return c[stage].sum;
+}
+
 /* Give the host's stage palette the guest's current one.
  *
  * dev_SetPalette re-expands whatever texture the host has bound to that
@@ -1138,6 +1219,7 @@ static void bake(IDirect3DDevice8 *dev, uint32_t stage, texture_entry *e,
     d3d8_base_set_palette((IDirect3DBaseTexture8 *)e->host, stage);
     upload(e->host, t);
     e->pal_sum = sum;
+    e->pal_addr = g_pal_data[stage];
 }
 
 /* Make the P8 texture bound to a stage show the palette the guest has for
@@ -1154,18 +1236,29 @@ static void bake(IDirect3DDevice8 *dev, uint32_t stage, texture_entry *e,
  * cache entry of its own, found by the palette's checksum and evicted like any
  * other -- and a draw switches the stage to the one that matches. A palette
  * edited in place changes the checksum, and so the texture, on the next draw.
- * The cost per P8 stage per draw is a 1 KB checksum. */
+ * The cost per P8 stage per draw is a 1 KB compare (stage_palette_sum).
+ *
+ * That suits a palette that comes back, not one rewritten for good. Medal of
+ * Honor: Frontline animates 14 palettes in place, a new one each frame: of 6,000
+ * variants traced none was ever drawn twice, and making ~12 host textures a
+ * frame for them (with the budget's releases behind them) took its busiest
+ * scene to 30 fps. So a texture keeps at most PAL_VARIANTS_PER_ADDRESS variants
+ * for one palette address, and past that the oldest is baked again in place.
+ * RECOMP_HLE_D3D8_PAL_REBAKE=0 makes a new one every time. */
+#define PAL_VARIANTS_PER_ADDRESS 4
+
 static void sync_palette(IDirect3DDevice8 *dev, uint32_t stage)
 {
-    texture_entry *e = g_bound_entry[stage], *v = NULL;
+    static int rebake = -1;
+    texture_entry *e = g_bound_entry[stage], *v = NULL, *oldest = NULL;
     unsigned long now;
     texture_layout t;
     uint32_t sum;
-    int i;
+    int i, same_address = 0;
 
     if (!e || !e->p8 || !e->host)
         return;
-    sum = palette_sum(g_pal_data[stage]);
+    sum = stage_palette_sum(stage);
     if (e->pal_sum == sum)
         return;
     if (!read_layout(e->va, &t))
@@ -1188,8 +1281,31 @@ static void sync_palette(IDirect3DDevice8 *dev, uint32_t stage)
             v = c;
             break;
         }
+        if (c->host && c->p8 && c->pal_addr == g_pal_data[stage] && c->data == e->data &&
+            c->format == e->format && c->size == e->size) {
+            uint32_t s;
+            int held = 0;
+            /* Bound on another stage: a draw may be about to use it. */
+            for (s = 0; s < MAX_STAGES; s++)
+                held |= s != stage && g_bound[s] == c->host;
+            if (!held) {
+                same_address++;
+                if (!oldest || c->used_swap < oldest->used_swap)
+                    oldest = c;
+            }
+        }
     }
-    if (v) {
+    if (rebake < 0)
+        rebake = xbox_EnvSwitch("RECOMP_HLE_D3D8_PAL_REBAKE", 1);
+    if (!v && rebake && same_address >= PAL_VARIANTS_PER_ADDRESS) {
+        v = oldest;
+        g_tex_gen++;             /* it answers to another object now */
+        v->va = e->va;
+        v->checksum = e->checksum;
+        v->checked_swap = now;
+        bake(dev, stage, v, &t, sum);
+        g_pal_animated++;
+    } else if (v) {
         g_pal_switches++;
         /* The texels are shared by every variant, and only the one the bind
          * found was checked this frame. */
@@ -1219,6 +1335,24 @@ static void sync_palette(IDirect3DDevice8 *dev, uint32_t stage)
         bake(dev, stage, v, &t, sum);
         g_pal_variants++;
         entry_count(v, &t);
+        /* RECOMP_HLE_D3D8_PAL_TRACE=<first swap>:<lines>: each variant made,
+         * to tell a palette the title really changes from a texture paired
+         * with a palette it is not drawn with. */
+        {
+            static long first = -2, lines;
+            if (first == -2) {
+                const char *tr = getenv("RECOMP_HLE_D3D8_PAL_TRACE");
+                first = -1;
+                if (tr)
+                    sscanf(tr, "%ld:%ld", &first, &lines);
+            }
+            if (first >= 0 && (long)now >= first && lines > 0) {
+                lines--;
+                fprintf(stderr, "[PAL-TRACE] swap %lu stage %u texture 0x%08X data 0x%08X "
+                        "%ux%u palette 0x%08X sum 0x%08X\n", now, (unsigned)stage, v->va,
+                        v->data, t.width, t.height, g_pal_data[stage], sum);
+            }
+        }
     }
     v->used_swap = now;
     host_stage_palette(dev, stage, sum);
@@ -1864,8 +1998,9 @@ static void report(void)
         if (g_pal_variants || g_pal_switches || g_pal_first)
             fprintf(stderr, "[HLE-D3D8] shadow palettes: %lu baked after upload, "
                     "%lu more made for another palette, %lu draws switched to "
-                    "one, %lu re-baked for new texels\n",
-                    g_pal_first, g_pal_variants, g_pal_switches, g_pal_rebakes);
+                    "one, %lu re-baked for new texels, %lu re-baked for a palette "
+                    "rewritten in place\n",
+                    g_pal_first, g_pal_variants, g_pal_switches, g_pal_rebakes, g_pal_animated);
         last = now;
     }
 }
