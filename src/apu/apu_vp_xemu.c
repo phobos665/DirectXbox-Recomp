@@ -202,8 +202,20 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
 
     //assert((d->regs[NV_PAPU_FECTL] & NV_PAPU_FECTL_FEMETHMODE) == 0);
 
-    d->regs[NV_PAPU_FEDECMETH] = method;
-    d->regs[NV_PAPU_FEDECPARAM] = argument;
+    /* xboxrecomp: only a trap writes FEDECMETH and FEDECPARAM. They tell
+     * DirectSound's ISR which voice went idle, and the hardware's front end
+     * stands still from the trap until the ISR has read them. Here methods
+     * run as the title writes them, from another host thread than the ISR's,
+     * so the next one replaced the voice's handle: Tony Hawk's Pro Skater 2X
+     * looked up voice 0x51CF as its first movie ended and faulted. Nor does a
+     * second idle voice of the same frame replace the first; its turn comes
+     * once the ISR has let the front end go, as it is still in its list. */
+    if (method == SE2FE_IDLE_VOICE &&
+        (d->regs[NV_PAPU_FECTL] & NV_PAPU_FECTL_FEMETHMODE)
+            != NV_PAPU_FECTL_FEMETHMODE_TRAPPED) {
+        d->regs[NV_PAPU_FEDECMETH] = method;
+        d->regs[NV_PAPU_FEDECPARAM] = argument;
+    }
     unsigned int selected_handle, list;
     switch (xr_case(method)) { /* xboxrecomp: xr_case */
     case NV1BA0_PIO_VOICE_LOCK:
