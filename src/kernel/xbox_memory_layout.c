@@ -1166,11 +1166,21 @@ int xbox_GuestLockOn(void)
     return g_guest_lock_on;
 }
 
+/* Set when the lock is let go while a host thread waits for it
+ * (xbox_GuestLockEnterTimed). NULL: that thread polls, as it always did. */
+static HANDLE s_gl_host_wake;
+
 void xbox_GuestLockInit(void)
 {
     if (g_guest_cs_ready)
         return;
     InitializeCriticalSection(&g_guest_cs);
+#ifdef _WIN32
+    /* Not on POSIX: the compat layer's timed event wait is on the wall clock,
+     * which can be set back under it, and its Sleep(1) has no 15 ms tick. */
+    if (xbox_EnvSwitch("RECOMP_GUEST_LOCK_HOST_WAKE", 1))
+        s_gl_host_wake = CreateEventW(NULL, FALSE, FALSE, NULL);   /* auto-reset */
+#endif
     g_guest_cs_ready = 1;
     if (xbox_GuestLockOn()) {
         fprintf(stderr, "  Guest lock: on -- one guest thread runs lifted "
@@ -1785,6 +1795,20 @@ static void guest_took(void)
     g_guest_since_ns = host_time_ns();
 }
 
+/* Let go of the lock (one level; callers count g_guest_depth down first), and
+ * once it is free wake a host thread waiting for it. A guest thread
+ * stands aside for a waiting host thread however long that takes
+ * (guest_outranked), so while the host thread slept its 1 ms between two
+ * looks the lock was free and nobody ran: in Pirates!, sailing, two such
+ * waits a vblank cost the main thread a third of its frame. */
+static void guest_cs_release(void)
+{
+    LeaveCriticalSection(&g_guest_cs);
+    if (s_gl_host_wake && g_guest_depth <= 0 &&
+        s_gl_waiting_at[GL_PRIO_HOST - GL_PRIO_MIN] > 0)
+        SetEvent(s_gl_host_wake);
+}
+
 /* Blocking acquire for a guest thread, counted as a waiter while it waits.
  * keep_turn: coming back from a kernel call that does not reschedule, so a
  * higher-priority waiter gets the lock at this thread's next back edge, not
@@ -1807,7 +1831,7 @@ static void guest_cs_enter_ex(int keep_turn)
             if (guest_reserved_against_me()) {
                 /* Another guest thread is in a kernel call that does not
                  * reschedule: give the lock back and wait for it. */
-                LeaveCriticalSection(&g_guest_cs);
+                guest_cs_release();
                 if (!waiting) {
                     guest_wait_begin(prio);
                     waiting = 1;
@@ -1818,7 +1842,7 @@ static void guest_cs_enter_ex(int keep_turn)
                 continue;
             }
             if (!keep_turn && g_guest_thread && guest_outranked(prio, since)) {
-                LeaveCriticalSection(&g_guest_cs);
+                guest_cs_release();
                 if (!waiting) {
                     guest_wait_begin(prio);
                     waiting = 1;
@@ -1878,7 +1902,7 @@ void xbox_GuestLockLeave(void)
     if (!xbox_GuestLockOn() || !g_guest_cs_ready || g_guest_depth <= 0)
         return;
     g_guest_depth--;
-    LeaveCriticalSection(&g_guest_cs);
+    guest_cs_release();
 }
 
 /* Release every level this thread holds, so it cannot block while holding
@@ -1892,7 +1916,7 @@ int xbox_GuestLockDrop(void)
         g_guest_takes_at_drop = g_guest_takes;
     while (g_guest_depth > 0) {
         g_guest_depth--;
-        LeaveCriticalSection(&g_guest_cs);
+        guest_cs_release();
         held++;
     }
     return held;
@@ -1927,8 +1951,15 @@ int xbox_GuestLockEnterTimed(DWORD ms)
     deadline = GetTickCount64() + ms;
     for (spins = 0; GetTickCount64() < deadline; ) {
         /* Yield at first, then sleep: a vblank thread waiting out a busy
-         * guest thread should not burn a core for the whole bound. */
-        Sleep(++spins < 50 ? 0 : 1);
+         * guest thread should not burn a core for the whole bound. The
+         * thread that lets go wakes it (guest_cs_release); the 1 ms is for
+         * the wake it missed. */
+        if (++spins < 50)
+            Sleep(0);
+        else if (s_gl_host_wake)
+            WaitForSingleObject(s_gl_host_wake, 1);
+        else
+            Sleep(1);
         if (TryEnterCriticalSection(&g_guest_cs)) {
             int64_t now = host_time_ns(), w = now - t0, max;
             guest_wait_end(GL_PRIO_HOST);
