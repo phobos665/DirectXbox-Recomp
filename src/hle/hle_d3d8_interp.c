@@ -97,6 +97,8 @@ typedef struct {
     int cut;                                     /* matched, but a matrix jumped */
     int reads_proj;                              /* its program reads the projection */
     uint32_t groups;                             /* the affine matrices it reads */
+    int cam;                                     /* world space: a draw of the frame before
+                                                  * through the same camera, or -1 */
 } InterpDraw;
 
 typedef struct {
@@ -233,6 +235,7 @@ void hle_d3d8_interp_draw(void (*fn)(const void *arg), const void *arg, size_t s
     l->draws[l->ndraws].match = -1;
     l->draws[l->ndraws].tier = 0;
     l->draws[l->ndraws].cut = 0;
+    l->draws[l->ndraws].cam = -1;
     /* Only what the program reads is the draw's: a register it never reads
      * holds whatever was last put there, and may jump about. Asked now,
      * while the draw's program is the one bound. */
@@ -650,16 +653,95 @@ static int camera_cut(const float *a, const float *b)
         return 1;                                /* turned over 45 degrees */
     for (i = 0; i < 3; i++)
         d2 += (pb[i] - pa[i]) * (pb[i] - pa[i]);
-    if (g_jump > 0.0f && d2 > (double)g_jump * g_jump)
-        return 1;
-    if (d2 > g_move_max * g_move_max)
-        g_move_max = sqrt(d2);
-    return 0;
+    return g_jump > 0.0f && d2 > (double)g_jump * g_jump;
 }
 
 static const float *regs_of(const InterpList *l, int i)
 {
     return l->regs + (size_t)i * (size_t)g_nregs * 4;
+}
+
+/* The cameras of a frame in world space: each view-projection drawn through,
+ * by target. */
+#define MAX_CAMERAS 32
+typedef struct {
+    const float *vp;
+    const void  *target;
+    int          draw;                           /* the first through it */
+    int          pair;                           /* that draw's in the frame before */
+} InterpCamera;
+
+static int camera_of(InterpCamera *cams, int *n, const InterpList *l, int i)
+{
+    const float *vp = regs_of(l, i);
+    const void *target = l->draws[i].key.target;
+    int c;
+
+    for (c = *n - 1; c >= 0; c--)
+        if (cams[c].target == target && memcmp(cams[c].vp, vp, 16 * sizeof(float)) == 0)
+            return c;
+    if (*n >= MAX_CAMERAS)
+        return -1;
+    cams[*n].vp = vp;
+    cams[*n].target = target;
+    cams[*n].draw = i;
+    cams[*n].pair = -1;
+    return (*n)++;
+}
+
+/* World space: where each draw's camera was in the frame before. The camera is
+ * all that moves a piece of the level, so a piece needs no match of its own,
+ * and must not depend on one: a title that clips its level on the CPU sends
+ * different vertices every frame, and drawn through the new camera among
+ * neighbours drawn through a blended one they come apart. Nor is a match's
+ * camera the draw's: with a split screen one mesh is drawn through each
+ * player's. A camera goes with the nearest of the frame before, on the same
+ * target, that motion could have brought here. */
+static void pair_cameras(InterpList *cur, const InterpList *prev)
+{
+    InterpCamera now[MAX_CAMERAS], was[MAX_CAMERAS];
+    int nnow = 0, nwas = 0, i, c, k;
+
+    for (i = 0; i < prev->ndraws; i++)
+        if (prev->draws[i].reads_proj)
+            camera_of(was, &nwas, prev, i);
+    for (i = 0; i < cur->ndraws; i++) {
+        InterpDraw *d = &cur->draws[i];
+        int had = nnow;
+
+        d->cam = -1;
+        if (!d->reads_proj)
+            continue;
+        c = camera_of(now, &nnow, cur, i);
+        if (c < 0)
+            continue;
+        if (nnow > had) {
+            double best = 0.0;
+
+            for (k = 0; k < nwas; k++) {
+                double pa[3], pb[3], far2 = 0.0;
+                int j;
+
+                if (was[k].target != now[c].target || camera_cut(was[k].vp, now[c].vp))
+                    continue;
+                if (camera_at(was[k].vp, pa) && camera_at(now[c].vp, pb))
+                    for (j = 0; j < 3; j++)
+                        far2 += (pb[j] - pa[j]) * (pb[j] - pa[j]);
+                else
+                    for (j = 0; j < 16; j++)
+                        far2 += (double)(now[c].vp[j] - was[k].vp[j]) *
+                                (now[c].vp[j] - was[k].vp[j]);
+                if (now[c].pair < 0 || far2 < best) {
+                    best = far2;
+                    now[c].pair = was[k].draw;
+                }
+            }
+            if (now[c].pair >= 0 && sqrt(best) > g_move_max &&
+                fabs(now[c].vp[14]) + fabs(now[c].vp[13]) + fabs(now[c].vp[12]) > 0.0)
+                g_move_max = sqrt(best);
+        }
+        d->cam = now[c].pair;
+    }
 }
 
 /* Match frame N (the list kept) to N-1 and get every matched 3D draw's
@@ -693,20 +775,30 @@ static int prepare_frame(void)
         g_prep_cap = n;
     }
     match_frames(cur, prev);
+    if (g_world)
+        pair_cameras(cur, prev);
     for (i = 0; i < cur->ndraws; i++) {
         InterpDraw *d = &cur->draws[i];
 
         if (!d->key.uses_proj)
             continue;
         prims3d += d->key.prims;
+        if (g_world && d->reads_proj && d->cam < 0) {
+            matched += d->key.prims;             /* seen from somewhere new */
+            cut += d->key.prims;
+            d->cut = 1;
+            continue;
+        }
+        if (g_world && !d->groups) {
+            matched += d->key.prims;             /* the camera is all that moves it */
+            continue;
+        }
         if (d->match < 0)
             continue;
         matched += d->key.prims;
         {
             const float *a = regs_of(prev, d->match) + (g_proj >= 0 ? 16 : 0);
             const float *b = regs_of(cur, i) + (g_proj >= 0 ? 16 : 0);
-            if (g_world && d->reads_proj && camera_cut(regs_of(prev, d->match), regs_of(cur, i)))
-                d->cut = 1;
             for (g = 0; g < g_groups; g++) {
                 float ta[16], tb[16];
                 if ((d->groups >> g) & 1u)
@@ -769,17 +861,20 @@ static void set_draw_registers(int i, double a)
     int g, k;
 
     memcpy(out, b, (size_t)g_nregs * 4 * sizeof(float));
+    if (g_world && d->cam >= 0) {
+        const float *pa = regs_of(prev, d->cam);
+        for (k = 0; k < 16; k++)
+            out[k] = (float)((1.0 - a) * pa[k] + a * b[k]);
+    }
     if (blend) {
         const float *pa = regs_of(prev, d->match);
         float *o = out;
 
         if (g_proj >= 0) {
             /* The same kind of projection both sides (the last row says
-             * perspective or not), or it is a change of view, not motion.
-             * With the view in it the last row turns too: camera_cut has
-             * looked at those. */
-            if (d->reads_proj &&
-                (g_world || memcmp(pa + 12, b + 12, 4 * sizeof(float)) == 0))
+             * perspective or not), or it is a change of view, not motion. */
+            if (!g_world && d->reads_proj &&
+                memcmp(pa + 12, b + 12, 4 * sizeof(float)) == 0)
                 for (k = 0; k < 16; k++)
                     o[k] = (float)((1.0 - a) * pa[k] + a * b[k]);
             o += 16;
