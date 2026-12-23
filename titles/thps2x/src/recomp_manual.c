@@ -161,7 +161,7 @@ extern void  xbox_D3D8SetInterpWorldSpace(int view_projection, int affine_first,
 #define THPS2X_X_SCALE  0x0030458Cu     /* how much sub_00190FB0 scales x, 0x1000 = 1 */
 
 /* Further than this in a frame is a new camera or a respawn, not motion: the
- * camera follows a skater at full speed at under 50 units a frame. */
+ * camera moves up to about 130 units a frame in the recorded demos. */
 #define THPS2X_JUMP     400.0f
 
 static float    g_thps2x_factor = 1.0f;

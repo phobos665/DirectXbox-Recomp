@@ -38,8 +38,8 @@ each, and `jump` is how far the camera or a matrix can move in one frame, in
 the title's units, before it is a cut: the matrices hold world positions, so
 "half its distance" says nothing about them. The five-second report's "the
 camera moved up to N units in a frame" is what to choose it from. Tony Hawk's
-Pro Skater 2X calls it with `(117, 96, 6, 3, 400)`: its camera moves 50 units
-a frame at most behind a skater at full speed.
+Pro Skater 2X calls it with `(117, 96, 6, 3, 400)`: its camera moves up to
+about 130 units a frame.
 
 Best with variable refresh (`vrr`, fullscreen), where each frame is shown the
 moment it is presented. Windowed, the compositor shows the newest frame at
@@ -100,6 +100,13 @@ straight line and turning a little off its arc: over 3 degrees in a frame, out
 by 0.03% in size, and the same for every draw, so nothing comes apart. A camera
 that turned over 45 degrees or moved past the title's `jump` is a cut.
 
+In world space the camera is all that moves a piece of the level, so those draws
+are not matched at all: each camera of a frame is paired with the nearest one of
+the frame before on the same target, and every draw takes its camera's. A level
+clipped on the CPU sends different vertices every frame, and matched draw by draw
+its near pieces were drawn through the new camera among neighbours drawn through
+a blended one. Only the draws with affine matrices (skinned meshes) need a match.
+
 **Held frames.** A frame is not interpolated, and the display keeps N-1 until
 N as at 60, when it has no 3D, when less than 60% of its 3D primitives
 matched, when more than half were cut, when a movie went over it, while a
@@ -140,12 +147,11 @@ Vulkan submits more slowly than D3D11 (its own frames take about 1.5 ms
 longer): at 2x the redraw is 1.3-3.4 ms and pacing is as good; at 3x most
 slots fit and some are late, and are skipped.
 
-## Results: Tony Hawk's Pro Skater 2X, the Hangar
+## Results: Tony Hawk's Pro Skater 2X
 
-2x, D3D11, widescreen, five-second windows of play: 294-300 in-between frames
-shown for each 300, 82-89% of 3D primitives matched, a redraw 0.4-0.5 ms on
-average, the game at 60.0 throughout. What is not matched is drawn as the newest
-frame has it.
+2x, D3D11, widescreen, the title's recorded demos in five-second windows:
+293-298 in-between frames shown for each 300, a redraw 0.2-0.4 ms on average, the
+game at 60.0 throughout. What is held is the demos' own camera cuts.
 
 ## Diagnostics
 
