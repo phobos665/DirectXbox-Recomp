@@ -141,6 +141,75 @@ extern uint32_t g_xbox_code_hi;
  *       g_eax = result;
  *   }
  */
+
+/* ── CRI's lock, as a lock ─────────────────────────────────── */
+
+/*
+ * CRI's movie and sound middleware guards itself with sub_000FA230 (enter) and
+ * sub_000FA270 (leave): the first enter saves the thread's priority in one
+ * global (0x00AAC358) and raises it to 15, a count (0x00414AC4) nests, and the
+ * last leave puts the priority back. On the Xbox's one CPU a thread at 15 is
+ * the only one running, so that is a lock. On several host cores two threads
+ * enter together; one saves the other's 15, or leaves on a count already 0,
+ * and keeps priority 15 for good. sub_00104570 leaves until the priority is no
+ * longer 15, so it then never returned: BLiNX froze in its start-up movies, in
+ * one run of two or three, and in nearly every run once lifted code got faster.
+ *
+ * Reason for the overrides: a real lock around the same pair, held by the
+ * thread for as long as its enters outnumber its leaves. A thread that waits
+ * while inside would stop the others for ever, where the console would let them
+ * in; so an enter gives up after 100 ms and goes on as before, and says so.
+ * Where the guest lock is on (ARM hosts) one thread runs at a time already,
+ * by priority, and this does nothing.
+ */
+#include "platform/xbox_winnt.h"
+int xbox_GuestLockOn(void);          /* src/kernel/xbox_memory_layout.h */
+
+static CRITICAL_SECTION g_cri_lock;
+static INIT_ONCE g_cri_once = INIT_ONCE_STATIC_INIT;
+static XBOX_THREAD_LOCAL int g_cri_held;
+
+static BOOL CALLBACK cri_lock_init(PINIT_ONCE once, PVOID param, PVOID *ctx)
+{
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&g_cri_lock);
+    return TRUE;
+}
+
+extern void sub_000FA230_gen(void);
+void sub_000FA230(void)
+{
+    if (!xbox_GuestLockOn()) {
+        ULONGLONG deadline = 0;
+
+        InitOnceExecuteOnce(&g_cri_once, cri_lock_init, NULL, NULL);
+        while (!TryEnterCriticalSection(&g_cri_lock)) {
+            if (!deadline) {
+                deadline = GetTickCount64() + 100;
+            } else if (GetTickCount64() >= deadline) {
+                static volatile LONG said;
+                if (InterlockedIncrement(&said) <= 3)
+                    fprintf(stderr, "[BLINX] CRI lock held 100 ms by another thread; going on\n");
+                goto without;
+            }
+            Sleep(0);
+        }
+        g_cri_held++;
+    }
+without:
+    sub_000FA230_gen();
+}
+
+extern void sub_000FA270_gen(void);
+void sub_000FA270(void)
+{
+    sub_000FA270_gen();
+    if (g_cri_held > 0) {
+        g_cri_held--;
+        LeaveCriticalSection(&g_cri_lock);
+    }
+}
+
 recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
 {
     /*
