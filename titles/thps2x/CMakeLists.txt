@@ -67,7 +67,7 @@ add_subdirectory(${XBOXRECOMP_DIR} ${CMAKE_BINARY_DIR}/xboxrecomp)
 
 # Collect generated recompiled code.
 # The recomp pipeline outputs files into src/recomp/gen/.
-# With --split 1000, you get gen_0000.c, gen_0001.c, etc.
+# With --split 250 (scripts/recompile.py's default), you get recomp_0000.c, recomp_0001.c, etc.
 # CONFIGURE_DEPENDS so re-running the recompiler picks up added/removed files
 # without a manual re-configure. A plain GLOB is evaluated once at configure
 # time, so a newly generated file (an extra chunk, recomp_stubs_unresolved.c)
@@ -171,3 +171,17 @@ endif()
 #     ENABLE_ICALL_TRACE=1
 #     VERBOSE_KERNEL_LOG=1
 # )
+#
+
+# Tony Hawk's Pro Skater 2X has no 16:9 mode: it always creates its device at
+# 640x480 and never reads the console's video settings. Widescreen widens its
+# camera, which src/recomp_manual.c does ("the widescreen camera"). Said here
+# as well as claimed in code so the launcher, which runs none of the game's
+# code, describes its one Widescreen switch correctly. The registers say which
+# vertex programs are 3D (sub_001AA2D0 loads the projection at c113 and the
+# view-projection at c117); they are not scaled.
+# CENTRE_2D: the game batches its text, and a batch holding a glyph parked off
+# the right of the screen measures as wide as a backdrop.
+if(COMMAND recomp_title_widescreen)
+    recomp_title_widescreen(HOR_PLUS REGISTER 113 117 CENTRE_2D)
+endif()

@@ -1,26 +1,37 @@
 [
  {
   "start": "0x001B9F64",
+  "observed": true,
   "note": "PsCreateSystemThreadEx StartContext1 observed at runtime; decodes as a function body."
  },
  {
   "start": "0x001C2420",
+  "observed": true,
   "note": "PsCreateSystemThreadEx StartContext1 observed at runtime; decodes as a function body."
  },
  {
   "start": "0x001DCB27",
+  "observed": true,
   "note": "Indirect-call target observed at runtime; decodes as a function body."
  },
  {
   "start": "0x00216BCC",
+  "observed": true,
   "note": "Indirect-call target observed at runtime; decodes as a function body."
  },
  {
   "start": "0x00216CE3",
+  "observed": true,
   "note": "Indirect-call target observed at runtime; decodes as a function body."
  },
  {
   "start": "0x002174A5",
+  "observed": true,
+  "note": "Indirect-call target observed at runtime; decodes as a function body."
+ },
+ {
+  "start": "0x000B99B0",
+  "observed": true,
   "note": "Indirect-call target observed at runtime; decodes as a function body."
  }
 ]
