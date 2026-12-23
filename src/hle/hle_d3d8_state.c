@@ -974,6 +974,49 @@ static void forward_pixel_shader(IDirect3DDevice8 *dev)
     }
 }
 
+/* Set around the draws read back from the vertex arrays the XDK or the
+ * title wrote into the push buffer, whose texture coordinate sets are
+ * already routed by D3DTSS_TEXCOORDINDEX (hle_d3d8_shadow_apply_states). */
+static int g_routed_arrays;
+
+void hle_d3d8_set_routed_arrays(int on)
+{
+    g_routed_arrays = on;
+}
+
+uint32_t hle_d3d8_shadow_texcoord_sets(void);   /* hle_d3d8.c */
+
+/* The set a stage reads in a routed draw (g_routed_arrays) that names set
+ * `named`. Stage s's own attribute (v9 + s) holds that set, but the host
+ * vertex carries only the sets of the draw's layout
+ * (hle_d3d8_shadow_texcoord_sets): an FVF's v9 .. v9 + ntex - 1
+ * (push_gather_fvf, inline_draw), or the registers a fixed-function
+ * declaration lists (push_gather_from, drawn as its equivalent FVF by
+ * ff_from_declaration). A stage past them has no attribute in the vertex,
+ * and reading it gave zeros. Such a stage reads the attribute of an earlier
+ * stage that names the same set. Sid Meier's Pirates! draws its characters'
+ * heads (hair, beards, the governor's wig) from prebuilt push buffers with a
+ * reflection on stage 0 (index 0 or 1 with camera-space reflection) and the
+ * stages after it at set 0: the town's under a one-set FVF, the ballroom's
+ * dancers (the player's hair and face) under a two-set declaration (v9, v10)
+ * with stages 1-3 at set 0. Sent to sets 2 and 3 they took no coordinates
+ * and the hair was drawn as one smeared texel, in stripes. Under a vertex
+ * program every stage keeps its own. */
+static uint32_t routed_set(uint32_t base_all, int s, uint32_t named)
+{
+    uint32_t sets = hle_d3d8_shadow_texcoord_sets();
+    int j;
+
+    if (sets & (1u << s))
+        return (uint32_t)s;
+    for (j = 0; j < s; j++) {
+        uint32_t other = HLE_MEM32(base_all + (uint32_t)(j * STAGE_SIZE * 4) + 4 * ts_slot(28));
+        if ((sets & (1u << j)) && (other & 0xFFFFu) == (named & 0xFFFFu))
+            return (uint32_t)j;
+    }
+    return named < 4u && (sets & (1u << named)) ? named : (uint32_t)s;
+}
+
 void hle_d3d8_shadow_apply_states(IDirect3DDevice8 *dev)
 {
     size_t i;
@@ -995,19 +1038,42 @@ void hle_d3d8_shadow_apply_states(IDirect3DDevice8 *dev)
     }
 
     for (s = 0; s < STAGES; s++) {
-        uint32_t base = hle_var_D3D_g_DeferredTextureState + (uint32_t)(s * STAGE_SIZE * 4);
+        uint32_t base_all = hle_var_D3D_g_DeferredTextureState;
+        uint32_t base = base_all + (uint32_t)(s * STAGE_SIZE * 4);
 
         for (i = 0; i < sizeof g_ts_map / sizeof g_ts_map[0]; i++) {
             uint32_t x = g_ts_map[i].xbox;
             uint32_t v = HLE_MEM32(base + 4 * ts_slot(x));
             DWORD host_value;
 
+            /* D3DTSS_TEXCOORDINDEX is carried out by the XDK, not by the
+             * GPU: SetTextureState_TexCoordIndex points vertex attribute
+             * 9 + stage at the set the stage names, and the XDK writes the
+             * vertex arrays through that table. A draw read back from those
+             * arrays -- a push buffer the title runs, arrays it pushed
+             * itself, vertices written inline in attribute order
+             * (hle_d3d8_set_routed_arrays) -- already has each stage's set
+             * in its own attribute, and routed again here it took the other
+             * set. Sid Meier's Pirates! draws its rooms with the
+             * lightmap on stage 0 at set 1 and the stone or wood on stage 1
+             * at set 0, from vertex buffers (the tavern floor) and from
+             * prebuilt push buffers (walls, hearth, the tables behind the
+             * nation choice); taken the same way for both, one kind always
+             * read its lightmap with the tiled coordinates. A generation
+             * mode keeps its index: it reads no set. The cached value
+             * carries the draw's kind in bit 31. */
+            if (x == 28) {
+                if (g_routed_arrays && !(v & 0xFFFF0000u))
+                    v = routed_set(base_all, s, v);
+                v |= g_routed_arrays ? 0x80000000u : 0u;
+            }
+
             /* The host's SetTexture rewrites COLOROP whenever a texture is
              * bound or unbound, so the operations are set on every draw. */
             if (g_prev_valid && g_prev_tss[s][x] == v && g_ts_map[i].kind != TS_OP)
                 continue;
             g_prev_tss[s][x] = v;
-            host_value = ts_to_host(g_ts_map[i].kind, v);
+            host_value = ts_to_host(g_ts_map[i].kind, x == 28 ? (v & 0x7FFFFFFFu) : v);
             host_SetTextureStageState(dev, (DWORD)s,
                                       (D3DTEXTURESTAGESTATETYPE)g_ts_map[i].host,
                                       host_value);
