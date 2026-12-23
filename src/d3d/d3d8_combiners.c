@@ -806,6 +806,8 @@ static int emit_xbox_textures(const NV2ACombinerState *state, char *buf,
         }
         if (state->tex_mode[i] != NV2A_TEXMODE_NONE)
             EMIT("    if (alpha_only[%d]) r_t%d.rgb = 1.0;\n", i, i);
+        if (state->alpha_kill & (1u << i))
+            EMIT("    if (r_t%d.a < 0.002) discard;\n", i);
     }
     *poff = off;
     return off;
@@ -1534,6 +1536,21 @@ BOOL d3d8_combiners_prepare_draw(void)
                 g_combiner_state.shadow[i] = sh;
                 forget_last_shaders();
             }
+        }
+    }
+    /* D3DTSS_ALPHAKILL, on the stages that sample a texture. */
+    {
+        BYTE kill = 0;
+
+        for (i = 0; i < NV2A_MAX_TEXTURES && i < 4; i++) {
+            const DWORD *tss = d3d8_GetTSS(i);
+            if (tss && tss[D3DTSS_ALPHAKILL] && d3d8_GetStageTexture(i) &&
+                g_combiner_state.tex_mode[i] != NV2A_TEXMODE_NONE)
+                kill |= (BYTE)(1u << i);
+        }
+        if (kill != g_combiner_state.alpha_kill) {
+            g_combiner_state.alpha_kill = kill;
+            forget_last_shaders();
         }
     }
 

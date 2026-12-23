@@ -1947,7 +1947,12 @@ static int shadow_can_draw(uint32_t xpt, uint32_t stride)
         }
         p = &g_programs[g_shadow_vs_slot];
         if (!p->has_declaration) {
+            static int said;
             g_draws_program++;           /* no vertex layout for the host */
+            if (said++ < 8)
+                fprintf(stderr, "[HLE-D3D8] skipped (no layout): vertex program 0x%08X, slot "
+                        "%d, stride %u, primitive %d\n", (unsigned)g_shadow_vs,
+                        g_shadow_vs_slot, (unsigned)stride, (int)xpt);
             return 0;
         }
         if (stride < p->extent) {        /* the declaration covers more than a vertex */
@@ -1990,7 +1995,11 @@ static int shadow_can_draw(uint32_t xpt, uint32_t stride)
         }
         shadow_use_viewport(1);
     } else {
-        if (fvf_stride(g_shadow_vs) != stride) {
+        /* A wider stride than the FVF is fine: the stream's stride is its own,
+         * with the FVF's attributes at the start of each vertex. Medal of
+         * Honor: Frontline draws FVF 0x142 (24 bytes) from 32-byte vertices,
+         * about one draw a frame, and they used to be dropped here. */
+        if (fvf_stride(g_shadow_vs) > stride) {
             static int said;
             if (said++ < 4)
                 fprintf(stderr, "[HLE-D3D8] skipped (stride): FVF 0x%08X wants stride %u, "

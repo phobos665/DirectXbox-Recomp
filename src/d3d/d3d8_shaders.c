@@ -493,10 +493,16 @@ static const char g_ps_end[] =
  * Texture object declarations must match the dimension of the SRV bound
  * at each stage, otherwise D3D11 fails to sample it correctly.
  * Above them, FF_PS_SIG_ALPHA_TEST: the alpha test can reject
- * (d3d8_alpha_test_can_reject), and only then is it in the shader.
+ * (d3d8_alpha_test_can_reject), and only then is it in the shader. Above that
+ * four bits, one per stage, for D3DTSS_ALPHAKILL: that stage's texel kills the
+ * fragment when its alpha is 0, before any of the stages combine. A variant for
+ * the same reason as the alpha test. Medal of Honor: Frontline's trees and
+ * railings are cut out this way, with neither alpha test nor blending on:
+ * ignored, each was a solid slab of its texture's background colour.
  */
 #define FF_PS_SRC_SIZE 16384
 #define FF_PS_SIG_ALPHA_TEST 0x100u
+#define FF_PS_SIG_ALPHA_KILL_SHIFT 9u
 
 static void build_ps_source(UINT sig, char *buf, int bufsize)
 {
@@ -523,6 +529,9 @@ static void build_ps_source(UINT sig, char *buf, int bufsize)
         /* Xbox A8 samples white RGB; DXGI A8 supplies zero RGB. */
         off += snprintf(buf + off, bufsize - off,
                         "    if (AlphaOnly[%d]) texels[%d].rgb = 1.0;\n", i, i);
+        if (sig & (1u << (FF_PS_SIG_ALPHA_KILL_SHIFT + i)))
+            off += snprintf(buf + off, bufsize - off,
+                            "    if (texels[%d].a < 0.002) discard;\n", i);
     }
     off += snprintf(buf + off, bufsize - off, "%s", g_ps_tail);
     if (sig & FF_PS_SIG_ALPHA_TEST)
@@ -618,9 +627,13 @@ static UINT ff_ps_compute_signature(void)
         IDirect3DBaseTexture8 *tex = d3d8_GetStageTexture(i);
         UINT dim = 0;
         if (tex) {
+            const DWORD *tss = d3d8_GetTSS(i);
             D3DRESOURCETYPE type = IDirect3DBaseTexture8_GetType(tex);
             if (type == D3DRTYPE_CUBETEXTURE)      dim = 1;
             else if (type == D3DRTYPE_VOLUMETEXTURE) dim = 2;
+            /* Not without a texture: nothing bound samples as alpha 0. */
+            if (tss && tss[D3DTSS_ALPHAKILL] && tss[D3DTSS_COLOROP] != D3DTOP_DISABLE)
+                sig |= 1u << (FF_PS_SIG_ALPHA_KILL_SHIFT + (UINT)i);
         }
         sig |= dim << (i * 2);
     }
