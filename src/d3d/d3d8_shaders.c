@@ -1173,7 +1173,7 @@ static void ff_vs_prepare_draw(DWORD fvf)
     if (mapped) {
         VSLightingConstants *lb = (VSLightingConstants *)mapped;
         const D3DMATERIAL8 *mat = d3d8_GetMaterial();
-        UINT i, active_count = 0;
+        UINT active_count = 0;
         memset(lb, 0, sizeof(*lb));
 
         /* Global ambient */
@@ -1197,12 +1197,11 @@ static void ff_vs_prepare_draw(DWORD fvf)
             lb->mat_ambient[0] = lb->mat_ambient[1] = lb->mat_ambient[2] = lb->mat_ambient[3] = 1.0f;
         }
 
-        /* Lights — pack enabled lights contiguously */
-        for (i = 0; i < d3d8_GetNumLights() && active_count < 8; i++) {
-            const D3DLIGHT8 *light;
-            if (!d3d8_GetLightEnable(i)) continue;
-            light = d3d8_GetLight(i);
-            if (!light) continue;
+        /* Lights — pack enabled lights contiguously, lowest index first */
+        D3DLIGHT8 on_lights[8];         /* copied together, as they are now */
+        UINT on_n = d3d8_CopyEnabledLights(on_lights, 8), on_i;
+        for (on_i = 0; on_i < on_n; on_i++) {
+            const D3DLIGHT8 *light = &on_lights[on_i];
 
             lb->lights[active_count].pos_type[0] = light->Position.x;
             lb->lights[active_count].pos_type[1] = light->Position.y;
