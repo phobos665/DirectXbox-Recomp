@@ -26,6 +26,19 @@ static int g_failed;
 
 static int near(float a, float b) { return fabsf(a - b) < 1e-4f; }
 
+/* Channel c's gain on stereo speaker `side` (0 left, 1 right), through the
+ * real stereo fold matrix. */
+static float spk(float lv[2][RECOMP_SPEAKERS], int c, int side)
+{
+    float fold[RECOMP_SPEAKERS][RECOMP_FOLD_MAX_CHANNELS];
+    float g = 0.0f;
+    int s;
+    recomp_audio_fold_matrix(2, fold);
+    for (s = 0; s < RECOMP_SPEAKERS; s++)
+        g += lv[c][s] * fold[s][side];
+    return g;
+}
+
 static void test_fold(void)
 {
     float f[RECOMP_SPEAKERS][RECOMP_FOLD_MAX_CHANNELS];
@@ -52,6 +65,144 @@ static void test_fold(void)
             for (k = 0; k < 6; k++)
                 identity &= near(f[s][k], s == k ? 1.0f : 0.0f);
         CHECK(identity, "5.1: each speaker to itself");
+    }
+
+    CHECK(!recomp_audio_has_centre(2) && recomp_audio_has_centre(6) &&
+          recomp_audio_has_centre(1) && !recomp_audio_has_centre(4),
+          "centre speaker: 5.1 has one, stereo and quad do not, mono needs none");
+    {
+        /* A stereo voice on all six bins: left on FL/C/BL, right on FR/LFE/BR. */
+        float base[2][RECOMP_SPEAKERS] = {{0}}, lv[2][RECOMP_SPEAKERS];
+        float prev = -1.0f, step = 0.0f, fall = 0.0f, f;
+        base[0][RECOMP_SPEAKER_FRONT_LEFT] = 0.65f;  base[0][RECOMP_SPEAKER_CENTER] = 0.65f;
+        base[0][RECOMP_SPEAKER_BACK_LEFT] = 0.33f;
+        base[1][RECOMP_SPEAKER_FRONT_RIGHT] = 0.65f; base[1][RECOMP_SPEAKER_LFE] = 0.33f;
+        base[1][RECOMP_SPEAKER_BACK_RIGHT] = 0.33f;
+#define FRESH() memcpy(lv, base, sizeof lv)
+/* What channel c reaches each speaker of a stereo device with, through the
+ * real stereo fold matrix: right whether the centre is still sent or was
+ * folded into the fronts. */
+#define SPK_L(c) spk(lv, c, 0)
+#define SPK_R(c) spk(lv, c, 1)
+#define H3 0.70710678f
+#define SCALE(lv) recomp_audio_scale_stereo_centre(2, 0, 3, 0, lv)
+        {
+            const float B = 0.33f * H3, H = 0.65f * H3;
+            FRESH(); SCALE(lv);
+            CHECK(lv[0][RECOMP_SPEAKER_CENTER] == 0.0f && near(SPK_L(0), 0.65f + B) && near(SPK_R(0), 0.0f) &&
+                  near(SPK_R(1), 0.65f + B) && near(SPK_L(1), 0.0f),
+                  "stereo voice on stereo device: no crossfeed, each channel on its own side");
+            FRESH(); recomp_audio_scale_stereo_centre(2, 0, 3, 1, lv);
+            CHECK(near(lv[0][RECOMP_SPEAKER_CENTER], 0.65f), "RECOMP_AUDIO_CENTRE_FOLD: the centre kept");
+            FRESH(); recomp_audio_scale_stereo_centre(2, 1, 0, 0, lv);
+            CHECK(near(lv[0][RECOMP_SPEAKER_CENTER], 0.65f), "device with a centre: the centre kept");
+            FRESH(); recomp_audio_scale_stereo_centre(1, 0, 3, 0, lv);
+            CHECK(near(lv[0][RECOMP_SPEAKER_CENTER], 0.65f), "mono voice: the centre kept, to fold to both fronts");
+            FRESH(); lv[1][RECOMP_SPEAKER_CENTER] = 0.65f; SCALE(lv);
+            CHECK(near(SPK_L(0), 0.65f + B + H) && near(SPK_R(0), H) &&
+                  near(SPK_R(1), 0.65f + B + H) && near(SPK_L(1), H),
+                  "both channels on the centre: a shared centre folds whole, all four gains as before");
+            FRESH(); lv[0][RECOMP_SPEAKER_FRONT_LEFT] = 0.0f; lv[0][RECOMP_SPEAKER_BACK_LEFT] = 0.0f; SCALE(lv);
+            CHECK(near(SPK_L(0), H) && near(SPK_R(0), H),
+                  "a channel heard only on the centre folds as before, so it is not silenced");
+            FRESH(); lv[1][RECOMP_SPEAKER_FRONT_RIGHT] = 0.0f; lv[1][RECOMP_SPEAKER_BACK_RIGHT] = 0.0f;
+            lv[1][RECOMP_SPEAKER_FRONT_LEFT] = 0.65f; SCALE(lv);
+            CHECK(near(SPK_R(0), H),
+                  "both channels on the left: the right speaker still fed through the centre");
+            FRESH(); lv[0][RECOMP_SPEAKER_FRONT_LEFT] = 0.0f; lv[0][RECOMP_SPEAKER_BACK_LEFT] = 0.0f;
+            lv[0][RECOMP_SPEAKER_FRONT_RIGHT] = 0.65f; SCALE(lv);
+            CHECK(near(SPK_L(0), H) && near(SPK_R(0), 0.65f + H),
+                  "channels swapped onto the other fronts: folded as before");
+            FRESH(); lv[0][RECOMP_SPEAKER_FRONT_LEFT] = 0.001f; lv[0][RECOMP_SPEAKER_BACK_LEFT] = 0.0f; SCALE(lv);
+            CHECK(near(SPK_L(0), 0.001f + H) && near(SPK_R(0), H),
+                  "a front send far below the centre: folded as before");
+            /* The right channel only on its back speaker, which folds into
+             * the right front: that speaker is fed, so no crossfeed. */
+            memset(lv, 0, sizeof lv);
+            lv[0][RECOMP_SPEAKER_FRONT_LEFT] = 0.5f; lv[0][RECOMP_SPEAKER_CENTER] = 0.5f;
+            lv[1][RECOMP_SPEAKER_BACK_RIGHT] = 1.0f; SCALE(lv);
+            CHECK(near(SPK_L(0), 0.5f) && near(SPK_R(0), 0.0f) && near(SPK_R(1), H3),
+                  "the other channel fed through a folded back: no crossfeed");
+            /* The same with only the left back folding (a right back speaker
+             * of its own): the right channel's back is no feed to the right
+             * front, so the crossfeed stays. */
+            memset(lv, 0, sizeof lv);
+            lv[0][RECOMP_SPEAKER_FRONT_LEFT] = 0.5f; lv[0][RECOMP_SPEAKER_CENTER] = 0.5f;
+            lv[1][RECOMP_SPEAKER_BACK_RIGHT] = 1.0f;
+            recomp_audio_scale_stereo_centre(2, 0, 1, 0, lv);
+            CHECK(near(lv[0][RECOMP_SPEAKER_FRONT_RIGHT], 0.5f * H3),
+                  "only the left back folds: the right front keeps the crossfeed");
+            CHECK(recomp_audio_back_folds(2) == 3 && recomp_audio_back_folds(4) == 0 &&
+                  recomp_audio_back_folds(6) == 0 && recomp_audio_back_folds(1) == 0,
+                  "backs fold into the fronts on stereo only, both sides");
+        }
+        /* A fade of the front send across the taper: the left speaker's
+         * level moves in small steps, and never down. */
+        for (f = 0.0f; f <= 1.0f; f += 0.001f) {
+            float left;
+            FRESH();
+            lv[0][RECOMP_SPEAKER_CENTER] = 1.0f; lv[0][RECOMP_SPEAKER_FRONT_LEFT] = f;
+            SCALE(lv);
+            left = SPK_L(0);
+            if (prev >= 0.0f && fabsf(left - prev) > step) step = fabsf(left - prev);
+            if (prev >= 0.0f && prev - left > fall) fall = prev - left;
+            prev = left;
+        }
+        CHECK(step < 0.01f, "a front fade across the taper never steps the level (largest step %.4f)",
+              (double)step);
+        CHECK(fall < 1e-6f, "turning the front send up never makes the speaker quieter (largest fall %.6f)",
+              (double)fall);
+        /* The right channel's front send faded through zero, at two left
+         * front levels: the left channel on the left speaker does not move
+         * at all, and the right speaker moves in small steps. */
+        {
+            static const float left_front[2] = {0.65f, 0.3f};
+            int k;
+            for (k = 0; k < 2; k++) {
+                float l0 = -1.0f, dev = 0.0f, pr = -1.0f, sr = 0.0f;
+                for (f = 0.0f; f <= 1.0f; f += 0.001f) {
+                    float r;
+                    FRESH();
+                    lv[0][RECOMP_SPEAKER_FRONT_LEFT] = left_front[k];
+                    lv[1][RECOMP_SPEAKER_FRONT_RIGHT] = f;
+                    SCALE(lv);
+                    if (l0 < 0.0f) l0 = SPK_L(0);
+                    if (fabsf(SPK_L(0) - l0) > dev) dev = fabsf(SPK_L(0) - l0);
+                    r = SPK_R(0) + SPK_R(1);
+                    if (pr >= 0.0f && fabsf(r - pr) > sr) sr = fabsf(r - pr);
+                    pr = r;
+                }
+                CHECK(dev < 1e-6f && sr < 0.01f,
+                      "the right front faded from zero (left front %.2f): left speaker's left "
+                      "channel steady (moved %.6f), right speaker smooth (%.4f)",
+                      (double)left_front[k], (double)dev, (double)sr);
+            }
+        }
+        /* The right channel's centre send faded up from zero, from a
+         * one-sided centre to a shared one: every speaker moves in small
+         * steps. */
+        {
+            float pl = -1.0f, pr = -1.0f, sl = 0.0f, sr = 0.0f;
+            for (f = 0.0f; f <= 1.0f; f += 0.001f) {
+                float l, r;
+                FRESH();
+                lv[1][RECOMP_SPEAKER_CENTER] = f * 0.65f;
+                SCALE(lv);
+                l = SPK_L(0) + SPK_L(1);
+                r = SPK_R(0) + SPK_R(1);
+                if (pl >= 0.0f && fabsf(l - pl) > sl) sl = fabsf(l - pl);
+                if (pr >= 0.0f && fabsf(r - pr) > sr) sr = fabsf(r - pr);
+                pl = l; pr = r;
+            }
+            CHECK(sl < 0.01f && sr < 0.01f,
+                  "the other centre faded in: both speakers move smoothly (%.4f, %.4f)",
+                  (double)sl, (double)sr);
+        }
+#undef SPK_L
+#undef SCALE
+#undef SPK_R
+#undef H3
+#undef FRESH
     }
 }
 
