@@ -1384,10 +1384,15 @@ HLE_ORIGINAL(D3D_BlockOnTime);
 HLE_ORIGINAL(D3D_BlockOnResource);
 HLE_ORIGINAL(D3DResource_BlockUntilNotBusy);
 
+void xbox_NV2A_AckNudge(void);
+
 HLE_EXPORT(CDevice_KickOff)
 {
     static int seen;
     wait_point("CDevice_KickOff", &seen);
+    /* The XDK body sets the PFB flush bit and spins until the ack thread
+     * clears it: wake that thread now rather than after its idle wait. */
+    xbox_NV2A_AckNudge();
     if (hle_original_CDevice_KickOff)
         HLE_CALL_ORIGINAL(CDevice_KickOff);
 }
