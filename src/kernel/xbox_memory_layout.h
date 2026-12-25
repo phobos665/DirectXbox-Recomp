@@ -645,6 +645,13 @@ uint32_t xbox_HeapAlloc(uint32_t size, uint32_t alignment);
 void xbox_HeapFree(uint32_t xbox_va);
 
 /**
+ * Say that the title set a page protection on this guest range. A protection
+ * belongs to the allocation, so xbox_HeapFree lifts it with the block; the
+ * host's pages would keep it, and the next owner's first write would fault.
+ */
+void xbox_HeapProtectNote(uint32_t xbox_va, uint32_t size, int writable);
+
+/**
  * Bytes remaining in the heap block containing this guest address, or 0 if the
  * heap never handed it out. Backs MmQueryAllocationSize and
  * ExQueryPoolBlockSize -- the host cannot answer either, since VirtualQuery on

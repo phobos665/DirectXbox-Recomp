@@ -5720,6 +5720,53 @@ uint32_t xbox_HeapBlockSize(uint32_t xbox_va)
     return r;
 }
 
+/* One bit per 4 KB guest page the title has made unwritable (see
+ * xbox_HeapProtectNote in the header). */
+#define HEAP_PROTECT_PAGES (128u * 1024u * 1024u / 4096u)
+static uint32_t g_heap_protected[HEAP_PROTECT_PAGES / 32u];
+
+void xbox_HeapProtectNote(uint32_t xbox_va, uint32_t size, int writable)
+{
+    uint32_t page = xbox_va / 4096u;
+    uint64_t end = ((uint64_t)xbox_va + size + 4095u) / 4096u;
+
+    if (!size)
+        return;
+    if (end > HEAP_PROTECT_PAGES)
+        end = HEAP_PROTECT_PAGES;
+    alloc_lock();
+    for (; page < end; page++) {
+        if (writable)
+            g_heap_protected[page / 32u] &= ~(1u << (page % 32u));
+        else
+            g_heap_protected[page / 32u] |= 1u << (page % 32u);
+    }
+    alloc_unlock();
+}
+
+/* Make a freed block's pages writable again where the title protected them. */
+static void heap_lift_protection(uint32_t va, uint32_t size)
+{
+    uint32_t page = va / 4096u;
+    uint64_t end = ((uint64_t)va + size + 4095u) / 4096u;
+
+    if (end > HEAP_PROTECT_PAGES)
+        end = HEAP_PROTECT_PAGES;
+    for (; page < end; page++) {
+        void *host = (void *)((uintptr_t)page * 4096u + g_memory_offset);
+        DWORD old;
+
+        if (!(g_heap_protected[page / 32u] & (1u << (page % 32u))))
+            continue;
+        g_heap_protected[page / 32u] &= ~(1u << (page % 32u));
+#ifdef _WIN32
+        VirtualProtect(host, 4096u, PAGE_READWRITE, &old);
+#else
+        w32_guest_protect(host, 4096u, PAGE_READWRITE, &old);
+#endif
+    }
+}
+
 static void xbox_HeapFree_unlocked(uint32_t xbox_va)
 {
     static int frees = 0, matched = 0;
@@ -5738,6 +5785,7 @@ static void xbox_HeapFree_unlocked(uint32_t xbox_va)
             continue;
         }
         g_heap_blocks[i].free = 1;
+        heap_lift_protection(g_heap_blocks[i].addr, g_heap_blocks[i].size);
         if (++matched % 512 == 0) {
             fprintf(stderr, "  [HEAP] frees=%d matched=%d blocks=%d\n",
                     frees, matched, g_heap_block_count);
