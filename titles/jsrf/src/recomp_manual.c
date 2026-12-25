@@ -153,6 +153,7 @@ void sub_0004ABA0(void)
  * xboxrecomp src/d3d/d3d8_xbox.h:
  */
 extern float xbox_D3D8ClaimHorPlus(void);
+extern void  xbox_D3D8SetInterpAuto(int bones_first, int bones_count, float jump);
 
 static float jsrf_memf(uint32_t va)
 {
@@ -196,6 +197,16 @@ void sub_00153FE0(void)
 {
     uint32_t camera = *jsrf_mem(g_esp + 4), angle = *jsrf_mem(g_esp + 8);
     float wider = jsrf_wider();
+    static int said;
+
+    /* For frame interpolation: the skinned programs index their bones from
+     * c11 (107 as the hardware counts) and every other matrix is read off the
+     * program or the draw. Further than 25 units in a frame, a skater being
+     * about 13 tall, is a cut. */
+    if (!said) {
+        said = 1;
+        xbox_D3D8SetInterpAuto(107, 84, 25.0f);
+    }
 
     if (wider == 1.0f) {
         sub_00153FE0_gen();
