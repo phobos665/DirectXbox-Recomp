@@ -820,6 +820,15 @@ int recomp_widescreen_title_centre_2d(void)
     return RECOMP_TITLE_CENTRE_2D;
 }
 
+#ifndef RECOMP_TITLE_PROJECTION_AUTO
+#define RECOMP_TITLE_PROJECTION_AUTO 0
+#endif
+
+int recomp_widescreen_title_auto_register(void)
+{
+    return RECOMP_TITLE_PROJECTION_AUTO;
+}
+
 int recomp_widescreen_title_extra_registers(int *out, int max)
 {
 #ifdef RECOMP_TITLE_EXTRA_PROJECTION_REGISTERS

@@ -123,6 +123,10 @@ RecompWideMode recomp_widescreen_title_mode(void);
  * them into `out`; the count. The first is the projection_register of the
  * resolution below, which the settings can override; these they cannot. */
 int            recomp_widescreen_title_extra_registers(int *out, int max);
+/* Whether the title's project said REGISTER AUTO: each vertex program's
+ * projection register is worked out from the program itself
+ * (nv2a_vsh_projection_register), and the registers named are not looked at. */
+int            recomp_widescreen_title_auto_register(void);
 /* Whether the title's project asked for the centre 2D policy by default
  * (recomp_title_widescreen ... CENTRE_2D); widescreen_2d overrides it. */
 int            recomp_widescreen_title_centre_2d(void);

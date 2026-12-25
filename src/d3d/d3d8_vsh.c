@@ -1246,6 +1246,8 @@ static VshCacheEntry *compile_shader(const DWORD *microcode, int num_insns,
     memset(g_emit_const_read, 0, sizeof g_emit_const_read);
     g_emit_const_indexed = 0;
     hlsl_len = d3d8_vsh_generate_hlsl(&program, hlsl_buf, HLSL_BUF);
+    if (recomp_widescreen_title_auto_register())
+        g_emit_proj_reg = nv2a_vsh_projection_register(&program);
     if (hlsl_len <= 0 || hlsl_len >= HLSL_BUF - 1) {
         fprintf(stderr, "D3D8 VSH: HLSL generation failed (%d bytes)\n", hlsl_len);
         free(hlsl_buf);
