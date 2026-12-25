@@ -77,7 +77,7 @@
 IDirect3DDevice8 *hle_d3d8_shadow_device(void);          /* hle_d3d8.c */
 
 #define INTERP_MAX_MULTIPLE  8
-#define INTERP_MAX_AFFINE    64                  /* registers */
+#define INTERP_MAX_AFFINE    84                  /* registers */
 #define INTERP_MAX_REGS      (4 + INTERP_MAX_AFFINE)
 #define INTERP_LIST_LIMIT    (96u * 1024u * 1024u)
 #define INTERP_ALIGN(n)      (((n) + 15u) & ~(size_t)15u)
@@ -104,6 +104,8 @@ typedef struct {
                                                   * through the same camera, or -1 */
     int ff;                                      /* world space: fixed function in
                                                   * perspective; its matrices are in ff[] */
+    int proj, aff;                               /* automatic: this program's projection and
+                                                  * first affine matrix, or -1 */
 } InterpDraw;
 
 /* What a fixed-function draw is transformed by, as the title set it, and view
@@ -133,6 +135,8 @@ typedef struct {
     double qa[4], qb[4];
     double sa[9], sb[9];
     double ta[3], tb[3];
+    int    seen;                                 /* ta and tb are where the camera is, seen
+                                                  * from the object */
 } Prepared;
 
 static int        g_multiple;                    /* frames shown a frame drawn; <2 off */
@@ -142,7 +146,20 @@ static int        g_proj = -1, g_aff_first = -1, g_aff_count, g_nregs, g_groups;
  * view times projection, and moving further than g_jump in a frame is a cut. */
 static int        g_world, g_rows = 4;
 static float      g_jump;
+/* A title whose programs each have their own registers
+ * (xbox_D3D8SetInterpAuto): a draw's are in it, the projection kept first and
+ * the affine matrices after, as g_proj's and g_aff_first's are. */
+static int        g_auto;
+#define KEEPS_PROJ           (g_proj >= 0 || g_auto)
 static double     g_move_max;                    /* the camera, in one frame */
+/* Automatic mode: how far matched matrices moved, those over g_jump too, or
+ * the report could never say that g_jump is too small. */
+static const double MOVE_STEP[] = { 1, 5, 10, 15, 25, 50, 100, 200, 400 };
+#define MOVE_STEPS (sizeof MOVE_STEP / sizeof *MOVE_STEP)
+static unsigned long g_moves[MOVE_STEPS + 1], g_moves_all, g_moves_over;
+/* Off for a mesh's later bones: the slots past the ones it has hold another
+ * mesh's, and how far those are apart is not motion. */
+static int           g_moves_count = 1;
 static InterpList g_list[2];
 static int        g_cur;                         /* the list being kept */
 static Prepared  *g_prep;                        /* g_groups a draw of the current list */
@@ -281,7 +298,7 @@ void hle_d3d8_interp_draw(void (*fn)(const void *arg), const void *arg, size_t s
             return;
         }
         l->regs = g;
-        if (g_world) {
+        if (g_world || g_auto) {
             InterpTransforms *t = (InterpTransforms *)realloc(l->ff, (size_t)n * sizeof *t);
             if (!t) {
                 l->whole = 0;
@@ -296,7 +313,7 @@ void hle_d3d8_interp_draw(void (*fn)(const void *arg), const void *arg, size_t s
     l->draws[l->ndraws].tier = 0;
     l->draws[l->ndraws].cut = 0;
     l->draws[l->ndraws].cam = -1;
-    l->draws[l->ndraws].ff = g_world && key->ff && l->ff && keep_transforms(&l->ff[l->ndraws]);
+    l->draws[l->ndraws].ff = (g_world || g_auto) && key->ff && l->ff && keep_transforms(&l->ff[l->ndraws]);
     /* Only what the program reads is the draw's: a register it never reads
      * holds whatever was last put there, and may jump about. Asked now,
      * while the draw's program is the one bound. */
@@ -306,11 +323,29 @@ void hle_d3d8_interp_draw(void (*fn)(const void *arg), const void *arg, size_t s
         key->uses_proj && g_aff_count ?
             d3d8_vsh_bound_reads(g_aff_first, g_aff_count, g_rows) : 0;
     r = l->regs + (size_t)l->ndraws * (size_t)g_nregs * 4;
-    if (g_proj >= 0) {
+    if (g_auto) {
+        InterpDraw *d = &l->draws[l->ndraws];
+        int indexed;
+
+        d3d8_vsh_bound_matrices(&d->proj, &d->aff, &indexed);
+        if (!key->uses_proj)
+            d->proj = d->aff = -1;
+        else if (indexed && g_aff_count)
+            d->aff = g_aff_first;
+        else
+            indexed = 0;
+        d->reads_proj = d->proj >= 0;
+        d->groups = d->aff < 0 ? 0 : indexed ? (1u << g_groups) - 1u : 1u;
+        memset(r, 0, (size_t)g_nregs * 4 * sizeof(float));
+        if (d->proj >= 0)
+            memcpy(r, c + d->proj * 4, 16 * sizeof(float));
+        if (d->aff >= 0)
+            memcpy(r + 16, c + d->aff * 4, (indexed ? (size_t)g_aff_count : 4) * 4 * sizeof(float));
+    } else if (g_proj >= 0) {
         memcpy(r, c + g_proj * 4, 16 * sizeof(float));
         r += 16;
     }
-    if (g_aff_count)
+    if (g_aff_count && !g_auto)
         memcpy(r, c + g_aff_first * 4, (size_t)g_aff_count * 4 * sizeof(float));
     push(&l->ops, &l->len, &l->cap, fn, arg, size, l->ndraws, &l->whole);
     l->ndraws++;
@@ -401,7 +436,9 @@ static const float *draw_translation(const InterpList *l, int i, float out[3])
     }
     if (!g_aff_count)
         return NULL;
-    r = l->regs + (size_t)i * (size_t)g_nregs * 4 + (g_proj >= 0 ? 16 : 0);
+    r = l->regs + (size_t)i * (size_t)g_nregs * 4 + (KEEPS_PROJ ? 16 : 0);
+    if (g_auto && l->draws[i].aff < 0)           /* one matrix: where it puts the origin */
+        r -= 16;
     out[0] = r[3];
     out[1] = r[7];
     out[2] = r[11];
@@ -626,6 +663,58 @@ static void prepare_group(Prepared *p, const float *a, const float *b, int *cut)
     dt = sqrt((p->tb[0] - p->ta[0]) * (p->tb[0] - p->ta[0]) +
               (p->tb[1] - p->ta[1]) * (p->tb[1] - p->ta[1]) +
               (p->tb[2] - p->ta[2]) * (p->tb[2] - p->ta[2]));
+    p->seen = 0;
+    if (g_auto) {
+        /* Where the camera is, seen from the object: what stays put when the
+         * object only turns about itself is ta, and when the camera only
+         * turns, this. Whichever moved less is the one that goes in a
+         * straight line; the other goes round. */
+        double m[2][9], at[2][3], dc = 0.0;
+        int s, i, k, flat = 0;
+
+        for (s = 0; s < 2; s++) {
+            const float *g = s ? b : a;
+            const double *t = s ? p->tb : p->ta;
+            double x[9], d;
+
+            for (i = 0; i < 3; i++)
+                for (k = 0; k < 3; k++)
+                    m[s][i * 3 + k] = g[i * 4 + k];
+            d = det3(m[s]);
+            flat |= fabs(d) < 1e-12;             /* no place to see it from */
+            for (k = 0; k < 3; k++) {
+                memcpy(x, m[s], sizeof x);
+                for (i = 0; i < 3; i++)
+                    x[i * 3 + k] = -t[i];
+                at[s][k] = fabs(d) < 1e-12 ? 0.0 : det3(x) / d;
+            }
+        }
+        /* In the camera's units, whatever the object is scaled by. */
+        for (i = 0; i < 3; i++) {
+            double v = 0.0;
+            for (k = 0; k < 3; k++)
+                v += m[1][i * 3 + k] * (at[1][k] - at[0][k]);
+            dc += v * v;
+        }
+        dc = sqrt(dc);
+        if (dc < dt && !flat) {
+            memcpy(p->ta, at[0], sizeof p->ta);
+            memcpy(p->tb, at[1], sizeof p->tb);
+            p->seen = 1;
+            dt = dc;
+        }
+        if (dot >= MAX_TURN_COS && g_moves_count) {
+            size_t n = 0;
+            while (n < MOVE_STEPS && dt > MOVE_STEP[n])
+                n++;
+            g_moves[n]++;
+            g_moves_all++;
+            if (dt > g_jump)
+                g_moves_over++;
+            else if (dt > g_move_max)
+                g_move_max = dt;
+        }
+    }
     if (dot < MAX_TURN_COS ||
         dt > (g_jump > 0.0f ? (double)g_jump : MAX_MOVE * fmax(da, db) + 1e-3)) {
         *cut = 1;                                /* a jump, not motion */
@@ -655,6 +744,15 @@ static void blend_group(const Prepared *p, double a, float *out)
             out[i * 4 + j] = (float)v;
         }
         out[i * 4 + 3] = (float)((1.0 - a) * p->ta[i] + a * p->tb[i]);
+    }
+    if (p->seen) {
+        double at[3];
+
+        for (i = 0; i < 3; i++)
+            at[i] = (1.0 - a) * p->ta[i] + a * p->tb[i];
+        for (i = 0; i < 3; i++)
+            out[i * 4 + 3] = (float)-(out[i * 4] * at[0] + out[i * 4 + 1] * at[1] +
+                                      out[i * 4 + 2] * at[2]);
     }
     out[12] = 0.0f;
     out[13] = 0.0f;
@@ -814,6 +912,53 @@ static void pair_cameras(InterpList *cur, const InterpList *prev)
     }
 }
 
+/* Automatic: each fixed-function draw's own transforms, against the draw it was
+ * matched with. A piece of the level that was not drawn in the frame before
+ * has none, but moves as the pieces beside it do, which share its matrix. */
+static void prepare_transforms(InterpList *cur, const InterpList *prev)
+{
+    int i, j, pass;
+
+    if (g_groups < 1)
+        return;
+    for (pass = 0; pass < 2; pass++)
+        for (i = 0; i < cur->ndraws; i++) {
+            InterpDraw *d = &cur->draws[i];
+            Prepared *p = &g_prep[i * g_groups];
+
+            if (!d->ff)
+                continue;
+            if (!pass) {
+                float ta[16], tb[16];
+                int jump = 0;
+
+                d->cam = -1;
+                p->ok = 0;
+                if (d->match < 0 || !prev->draws[d->match].ff)
+                    continue;
+                transpose((const float *)&prev->ff[d->match].world, ta);
+                transpose((const float *)&cur->ff[i].world, tb);
+                prepare_group(p, ta, tb, &jump);
+                if (jump || camera_cut(prev->ff[d->match].vp, cur->ff[i].vp))
+                    d->cut = 1;
+                else
+                    d->cam = d->match;
+            } else if (d->cam < 0) {
+                for (j = 0; j < cur->ndraws; j++)
+                    if (cur->draws[j].ff && cur->draws[j].cam >= 0 &&
+                        cur->draws[j].cam == cur->draws[j].match &&
+                        cur->draws[j].key.target == d->key.target &&
+                        memcmp(&cur->ff[j].world, &cur->ff[i].world, sizeof cur->ff[i].world) == 0 &&
+                        memcmp(cur->ff[j].vp, cur->ff[i].vp, sizeof cur->ff[i].vp) == 0) {
+                        d->cam = cur->draws[j].cam;
+                        *p = g_prep[j * g_groups];
+                        d->cut = 0;
+                        break;
+                    }
+            }
+        }
+}
+
 /* Match frame N (the list kept) to N-1 and get every matched 3D draw's
  * matrices ready; decide whether the frame can be interpolated. */
 static int prepare_frame(void)
@@ -847,12 +992,21 @@ static int prepare_frame(void)
     match_frames(cur, prev);
     if (g_world)
         pair_cameras(cur, prev);
+    if (g_auto)
+        prepare_transforms(cur, prev);
     for (i = 0; i < cur->ndraws; i++) {
         InterpDraw *d = &cur->draws[i];
 
         if (!d->key.uses_proj && !d->ff)
             continue;
         prims3d += d->key.prims;
+        if (g_auto && d->ff) {
+            if (d->cam >= 0 || d->cut)
+                matched += d->key.prims;
+            if (d->cut)
+                cut += d->key.prims;
+            continue;
+        }
         if (g_world && (d->reads_proj || d->ff) && d->cam < 0) {
             matched += d->key.prims;             /* seen from somewhere new */
             cut += d->key.prims;
@@ -882,10 +1036,26 @@ static int prepare_frame(void)
             continue;
         matched += d->key.prims;
         {
-            const float *a = regs_of(prev, d->match) + (g_proj >= 0 ? 16 : 0);
-            const float *b = regs_of(cur, i) + (g_proj >= 0 ? 16 : 0);
+            const float *a = regs_of(prev, d->match) + (KEEPS_PROJ ? 16 : 0);
+            const float *b = regs_of(cur, i) + (KEEPS_PROJ ? 16 : 0);
+            if (g_auto && d->proj >= 0 &&
+                camera_cut(regs_of(prev, d->match), regs_of(cur, i)))
+                d->cut = 1;
             for (g = 0; g < g_groups; g++) {
                 float ta[16], tb[16];
+                int jump = 0;
+                if (g_auto) {
+                    /* A bone past the ones a mesh has holds another's: only
+                     * the first says the whole mesh jumped. */
+                    g_prep[i * g_groups + g].ok = 0;
+                    g_moves_count = g == 0;
+                    if ((d->groups >> g) & 1u)
+                        prepare_group(&g_prep[i * g_groups + g], a + g * 16, b + g * 16, &jump);
+                    g_moves_count = 1;
+                    if (jump && g == 0)
+                        d->cut = 1;
+                    continue;
+                }
                 if ((d->groups >> g) & 1u)
                     prepare_group(&g_prep[i * g_groups + g],
                                   four_rows(a + g * g_rows * 4, ta),
@@ -917,8 +1087,11 @@ static int prepare_frame(void)
             for (i = 0; i < cur->ndraws && said < 40; i++) {
                 const InterpDraw *d = &cur->draws[i];
                 if (d->cut) {
-                    const float *a = regs_of(prev, d->match) + (g_proj >= 0 ? 16 : 0);
-                    const float *b = regs_of(cur, i) + (g_proj >= 0 ? 16 : 0);
+                    const float *a, *b;
+                    if (d->match < 0)
+                        continue;
+                    a = regs_of(prev, d->match) + (KEEPS_PROJ ? 16 : 0);
+                    b = regs_of(cur, i) + (KEEPS_PROJ ? 16 : 0);
                     fprintf(stderr, "[INTERP]   draw %d tier %d vs %lx prims %u: "
                             "t (%.2f %.2f %.2f) -> (%.2f %.2f %.2f)\n", i, d->tier,
                             (unsigned long)d->key.vs, d->key.prims, a[3], a[7], a[11],
@@ -931,6 +1104,15 @@ static int prepare_frame(void)
         return 0;
     }
     return 1;
+}
+
+/* Automatic: a draw's matrices into the registers its program reads. */
+static void put_draw_registers(const InterpDraw *d, const float *regs)
+{
+    if (d->aff >= 0)
+        d3d8_vsh_set_constant(d->aff, regs + 16, d->groups == 1u ? 4 : g_aff_count);
+    if (d->proj >= 0)
+        d3d8_vsh_set_constant(d->proj, regs, 4);
 }
 
 /* Draw i's registers at a: blended where it was matched and is 3D, N's
@@ -955,7 +1137,12 @@ static void set_draw_registers(int i, double a)
         const float *pa = regs_of(prev, d->match);
         float *o = out;
 
-        if (g_proj >= 0) {
+        if (g_auto) {
+            if (d->proj >= 0 && d->proj == prev->draws[d->match].proj)
+                for (k = 0; k < 16; k++)
+                    o[k] = (float)((1.0 - a) * pa[k] + a * b[k]);
+            o += 16;
+        } else if (g_proj >= 0) {
             /* The same kind of projection both sides (the last row says
              * perspective or not), or it is a change of view, not motion. */
             if (!g_world && d->reads_proj &&
@@ -973,7 +1160,10 @@ static void set_draw_registers(int i, double a)
             }
         }
     }
-    if (g_proj >= 0) {
+    if (g_auto) {
+        if (blend)
+            put_draw_registers(d, out);
+    } else if (g_proj >= 0) {
         d3d8_vsh_set_constant(g_proj, out, 4);
         if (g_aff_count)
             d3d8_vsh_set_constant(g_aff_first, out + 16, g_aff_count);
@@ -1061,6 +1251,8 @@ static void redraw(double a)
         h->fn(h->size ? (const void *)(h + 1) : NULL);
         if (ff)
             restore_draw_transforms(h->draw);
+        else if (g_auto && h->draw >= 0)
+            put_draw_registers(&cur->draws[h->draw], regs_of(cur, h->draw));
         off += sizeof(op_header) + INTERP_ALIGN(h->size);
     }
     if (g_dump_prefix && g_swaps + 1 >= g_dump_from && g_dumped < 24) {
@@ -1110,7 +1302,20 @@ static long long gate_idle(long long now, long long release)
         if (hle_d3d8_capture_active() || hle_d3d8_movie_layer_shown())
             g_held_other++;
         else
+        {
+            unsigned long was[MOVE_STEPS + 1], over = g_moves_over;
+            memcpy(was, g_moves, sizeof was);
             g_frame_ok = prepare_frame();
+            /* Which frames went over the limit, and whether all of them did
+             * (a cut) or the tail did (the limit is too low). */
+            if (g_moves_over - over > 50 && getenv("RECOMP_INTERP_DEBUG")) {
+                size_t n;
+                fprintf(stderr, "[INTERP]   frame before swap %lu:", g_swaps + 1);
+                for (n = 0; n < MOVE_STEPS; n++)
+                    fprintf(stderr, " <=%g: %lu", MOVE_STEP[n], g_moves[n] - was[n]);
+                fprintf(stderr, " more: %lu\n", g_moves[MOVE_STEPS] - was[MOVE_STEPS]);
+            }
+        }
     }
     if (!g_frame_ok || span <= g_qpf / 1000 || span > g_qpf / 10)
         return 0;
@@ -1171,23 +1376,29 @@ static long long gate_idle(long long now, long long release)
  * what was kept, since its draws carry the old ones. */
 static void follow_registers(void)
 {
-    int proj, first, count, rows, world;
-    float jump;
+    int proj, first, count, rows, world, own;
+    float jump, own_jump;
 
     d3d8_vsh_interp_registers(&proj, &first, &count);
     world = d3d8_vsh_interp_world_space(&rows, &jump);
+    own = d3d8_vsh_interp_auto(&own_jump);
+    if (own) {
+        proj = -1;
+        jump = own_jump;
+    }
     if (count > INTERP_MAX_AFFINE)
         count = INTERP_MAX_AFFINE - INTERP_MAX_AFFINE % rows;
     g_jump = jump;
-    if (world == g_world && rows == g_rows && proj == g_proj && first == g_aff_first && count == g_aff_count && g_nregs)
+    if (own == g_auto && world == g_world && rows == g_rows && proj == g_proj && first == g_aff_first && count == g_aff_count && g_nregs)
         return;
     g_proj = proj;
     g_aff_first = first;
     g_aff_count = count;
     g_world = world;
+    g_auto = own;
     g_rows = rows;
     g_groups = count / rows;
-    g_nregs = (proj >= 0 ? 4 : 0) + count;
+    g_nregs = (proj >= 0 || own ? 4 : 0) + count;
     list_retire(&g_list[0]);
     list_retire(&g_list[1]);
     {
@@ -1201,6 +1412,12 @@ static void follow_registers(void)
             g_list[i].draws = NULL;
             g_list[i].cap_draws = 0;
         }
+    }
+    if (own) {
+        fprintf(stderr, "[INTERP] blending the matrices each program reads, and %d "
+                "bones from c%d\n", g_groups, first);
+        fflush(stderr);
+        return;
     }
     fprintf(stderr, "[INTERP] blending c%d-c%d as the %s, %s%d affine "
             "matrices of %d rows from c%d\n", proj, proj + 3,
@@ -1296,7 +1513,20 @@ void hle_d3d8_interp_report(void)
             g_redraws ? g_off_ms_sum / (double)g_redraws : 0.0, g_off_ms_max,
             g_redraws ? g_alpha_sum / (double)g_redraws : 0.0,
             g_on ? "" : " (off)");
-    if (g_world)
+    if (g_auto) {
+        fprintf(stderr, "[INTERP]   matrices moved up to %.4g units in a frame; %lu of "
+                "%lu moved over %.4g and were cut\n", g_move_max, g_moves_over,
+                g_moves_all, (double)g_jump);
+        if (getenv("RECOMP_INTERP_DEBUG")) {
+            size_t n;
+            fprintf(stderr, "[INTERP]   moves:");
+            for (n = 0; n < MOVE_STEPS; n++)
+                fprintf(stderr, " <=%g: %lu", MOVE_STEP[n], g_moves[n]);
+            fprintf(stderr, " more: %lu\n", g_moves[MOVE_STEPS]);
+        }
+        memset(g_moves, 0, sizeof g_moves);
+        g_moves_all = g_moves_over = 0;
+    } else if (g_world)
         fprintf(stderr, "[INTERP]   the camera moved up to %.4g units in a frame (over "
                 "%.4g is a cut)\n", g_move_max, (double)g_jump);
     fflush(stderr);

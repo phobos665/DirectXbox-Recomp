@@ -450,7 +450,14 @@ static void pb_constant(uint32_t reg, const float v[4])
  * loads (replaced calls) are mirrored too, so the memory stays whole, but only
  * a start the title wrote is handed on: the XDK's are the API's selections,
  * which hle_d3d8.c has already seen. A program runs to the instruction whose
- * final flag (bit 0 of its fourth word) is set. */
+ * final flag (bit 0 of its fourth word) is set.
+ *
+ * A start only names the slot: what runs is what the slot holds when a draw
+ * comes. XDK 4134 writes START 0 and then loads its screen-space program into
+ * slot 0. Read at the start, Jet Set Radio Future's full-screen shadow quad
+ * ran the outline program of the skater drawn before it, and the shadow came
+ * out as a black slab across the picture. So the start is handed on as a
+ * notice, and the program is read when a draw asks for it. */
 #define PB_PROG_FIRST   0x0B00u
 #define PB_PROG_END     0x0B80u
 #define PB_PROG_LOAD    0x1E9Cu
@@ -458,26 +465,38 @@ static void pb_constant(uint32_t reg, const float v[4])
 #define PB_PROG_SLOTS   136u
 static uint32_t g_pb_prog[PB_PROG_SLOTS][4];
 static uint32_t g_pb_prog_load;
-void hle_d3d8_pb_program_started(const DWORD *microcode, int count);   /* hle_d3d8.c */
+static uint32_t g_pb_prog_start;
+void hle_d3d8_pb_program_started(void);     /* hle_d3d8.c */
+void hle_d3d8_pb_program_written(void);
+
+/* The program at the slot last started: its microcode and its length. */
+const DWORD *hle_d3d8_pb_program(int *count)
+{
+    uint32_t end = g_pb_prog_start;
+
+    while (end < PB_PROG_SLOTS - 1u && !(g_pb_prog[end][3] & 1u))
+        end++;
+    *count = (int)(end - g_pb_prog_start + 1u);
+    return (const DWORD *)g_pb_prog[g_pb_prog_start];
+}
 
 static void pb_program_method(uint32_t m, uint32_t v, int replaced)
 {
     if (m == PB_PROG_LOAD) {
         g_pb_prog_load = v;
     } else if (m == PB_PROG_START) {
-        uint32_t end = v;
-
         if (replaced || v >= PB_PROG_SLOTS)
             return;
-        while (end < PB_PROG_SLOTS - 1u && !(g_pb_prog[end][3] & 1u))
-            end++;
-        hle_d3d8_pb_program_started((const DWORD *)g_pb_prog[v], (int)(end - v + 1u));
+        g_pb_prog_start = v;
+        hle_d3d8_pb_program_started();
     } else if (m >= PB_PROG_FIRST && m < PB_PROG_END && g_pb_prog_load < PB_PROG_SLOTS) {
         uint32_t word = ((m - PB_PROG_FIRST) / 4u) & 3u;
 
         g_pb_prog[g_pb_prog_load][word] = v;
-        if (word == 3u)
+        if (word == 3u) {
             g_pb_prog_load++;
+            hle_d3d8_pb_program_written();
+        }
     }
 }
 

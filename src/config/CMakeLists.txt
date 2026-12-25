@@ -41,6 +41,11 @@ endif()
 # both link it, so the two cannot be told different things; a title that
 # would rather say it in code calls recomp_widescreen_title.
 #
+# REGISTER AUTO is for a title whose programs each keep it somewhere else
+# (Jet Set Radio Future has over a hundred programs and dozens of places):
+# the renderer reads it off each program, as the four constants its position
+# is dotted with.
+#
 # A title where widescreen cannot be right at all says so to its launcher
 # instead: recomp_add_launcher(... NO_WIDESCREEN).
 function(recomp_title_widescreen MODE)
@@ -61,7 +66,9 @@ function(recomp_title_widescreen MODE)
     if(_wide_CENTRE_2D)
         target_compile_definitions(xbox_config PRIVATE RECOMP_TITLE_CENTRE_2D=1)
     endif()
-    if(DEFINED _wide_REGISTER)
+    if("${_wide_REGISTER}" STREQUAL "AUTO")
+        target_compile_definitions(xbox_config PRIVATE RECOMP_TITLE_PROJECTION_AUTO=1)
+    elseif(DEFINED _wide_REGISTER)
         list(LENGTH _wide_REGISTER _count)
         if(_count GREATER 4)
             message(FATAL_ERROR

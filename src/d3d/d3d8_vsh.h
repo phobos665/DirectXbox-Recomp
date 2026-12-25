@@ -163,6 +163,12 @@ void d3d8_vsh_interp_registers(int *projection, int *affine_first, int *affine_c
 /* xbox_D3D8SetInterpWorldSpace: 1 when the projection register is the whole
  * camera, the registers in an affine matrix (4 or 3), and the jump (0 none). */
 int d3d8_vsh_interp_world_space(int *affine_rows, float *jump);
+/* xbox_D3D8SetInterpAuto: 1 when each program's own matrices are blended. */
+int d3d8_vsh_interp_auto(float *jump);
+/* The matrices the bound program places its vertices with
+ * (nv2a_vsh_projection_register), each -1 for none, and whether it reads
+ * constants through a0, which is how it reads bones. */
+void d3d8_vsh_bound_matrices(int *projection, int *modelview, int *indexed);
 
 /**
  * The whole constant bank, as NV2A_VS_MAX_CONSTANTS float4 registers laid out

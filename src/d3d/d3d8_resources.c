@@ -475,6 +475,8 @@ BOOL d3d8_format_has_conversion(D3DFORMAT fmt)
     case D3DFMT_LIN_AL8:
     case D3DFMT_A8L8:
     case D3DFMT_LIN_A8L8:
+    case D3DFMT_X1R5G5B5:
+    case D3DFMT_LIN_X1R5G5B5:
     case D3DFMT_R5G5B5A1:
     case D3DFMT_LIN_R5G5B5A1:
     case D3DFMT_R4G4B4A4:
@@ -545,6 +547,22 @@ void d3d8_convert_linear_pixels(D3DFORMAT fmt, UINT width, UINT height,
                 d[x * 4 + 0] = d[x * 4 + 1] = d[x * 4 + 2] = s[x * 2 + 0];
                 d[x * 4 + 3] = s[x * 2 + 1];
             }
+        }
+        break;
+    }
+
+    case D3DFMT_X1R5G5B5:
+    case D3DFMT_LIN_X1R5G5B5: {
+        /* The NV2A samples this format's alpha as 1 whatever the X bit
+         * holds, and no RHI format does, so the bit is set here. Left as it
+         * was, alpha came out 0: Jet Set Radio Future multiplies a cloud
+         * shadow in this format over a whole district, and the alpha test
+         * then threw away every wall and road in it. */
+        for (y = 0; y < height; y++) {
+            const uint16_t *s = (const uint16_t *)(src + (size_t)y * width * 2);
+            uint16_t *d = (uint16_t *)(dst + (size_t)y * width * 2);
+            for (x = 0; x < width; x++)
+                d[x] = (uint16_t)(s[x] | 0x8000u);
         }
         break;
     }

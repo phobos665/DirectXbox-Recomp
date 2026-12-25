@@ -349,8 +349,89 @@ static void test_exp_log_are_partial_precision(void)
           && d1[3] == 1.0f, "LOG gives (exponent, mantissa, log2|x|, 1)");
 }
 
+static void test_projection_register(void)
+{
+    static const NV2AVshSwizzle whole = { 0, 1, 2, 3 };
+    NV2AVshInstruction *in;
+    int c;
+
+    /* dp4 oPos.x, R0, c[n] ... dp4 oPos.w, R0, c[n+3], then the XDK's scale */
+    memset(&g_prog, 0, sizeof g_prog);
+    for (c = 0; c < 4; c++) {
+        in = &g_prog.insns[c];
+        in->mac_op = NV2A_VSH_MAC_DP4;
+        in->mac_src[0].swizzle = in->mac_src[1].swizzle = whole;
+        in->mac_src[1].reg_type = NV2A_VSH_REG_CONST;
+        in->mac_src[1].reg_index = 103 + c;
+        in->mac_dst.temp_reg = -1;
+        in->mac_dst.output_reg = NV2A_VSH_OUT_POS;
+        in->mac_dst.output_mask = (uint8_t)(8 >> c);
+        in->ilu_dst.temp_reg = -1;
+        in->ilu_dst.output_reg = NV2A_VSH_OUT_NONE;
+    }
+    in = &g_prog.insns[4];
+    in->mac_op = NV2A_VSH_MAC_MUL;
+    in->mac_dst.temp_reg = -1;
+    in->mac_dst.output_reg = NV2A_VSH_OUT_POS;
+    in->mac_dst.output_mask = 0xE;
+    in->ilu_dst.temp_reg = -1;
+    in->ilu_dst.output_reg = NV2A_VSH_OUT_NONE;
+    g_prog.length = 5;
+    CHECK(nv2a_vsh_projection_register(&g_prog, NULL) == 103, "projection read off the program");
+
+    /* The same through a temporary: dp4 R3.x..w, then mov oPos, R3 */
+    for (c = 0; c < 4; c++) {
+        in = &g_prog.insns[c];
+        in->mac_dst.temp_reg = 3;
+        in->mac_dst.write_mask = (uint8_t)(8 >> c);
+        in->mac_dst.output_reg = NV2A_VSH_OUT_NONE;
+        in->mac_dst.output_mask = 0;
+    }
+    in = &g_prog.insns[4];
+    in->mac_op = NV2A_VSH_MAC_MOV;
+    in->mac_src[0].reg_type = NV2A_VSH_REG_TEMP;
+    in->mac_src[0].reg_index = 3;
+    in->mac_src[0].swizzle = whole;
+    in->mac_dst.output_mask = 0xF;
+    CHECK(nv2a_vsh_projection_register(&g_prog, NULL) == 103, "projection followed through a temporary");
+
+    /* A model-view before it: dp4 R3, v0, c[11..14], then dp4 oPos, R3, c[103..106] */
+    {
+        int mv = 0;
+
+        for (c = 0; c < 4; c++) {
+            in = &g_prog.insns[c];
+            in->mac_src[0].reg_type = NV2A_VSH_REG_INPUT;
+            in->mac_src[1].reg_index = 11 + c;
+            g_prog.insns[4 + c] = *in;
+            in = &g_prog.insns[4 + c];
+            in->mac_src[0].reg_type = NV2A_VSH_REG_TEMP;
+            in->mac_src[0].reg_index = 3;
+            in->mac_src[1].reg_index = 103 + c;
+            in->mac_dst.temp_reg = -1;
+            in->mac_dst.write_mask = 0;
+            in->mac_dst.output_reg = NV2A_VSH_OUT_POS;
+            in->mac_dst.output_mask = (uint8_t)(8 >> c);
+        }
+        g_prog.length = 8;
+        CHECK(nv2a_vsh_projection_register(&g_prog, &mv) == 103 && mv == 11,
+              "the model-view before the projection");
+        g_prog.length = 5;
+        in = &g_prog.insns[4];
+        in->mac_op = NV2A_VSH_MAC_MOV;
+    }
+
+    /* An indexed matrix is a bone's; a bare mov oPos, v0 is 2D */
+    for (c = 0; c < 4; c++)
+        g_prog.insns[c].mac_src[1].rel_addr = 1;
+    CHECK(nv2a_vsh_projection_register(&g_prog, NULL) == -1, "an indexed matrix is no projection");
+    in->mac_src[0].reg_type = NV2A_VSH_REG_INPUT;
+    CHECK(nv2a_vsh_projection_register(&g_prog, NULL) == -1, "a program that copies its position is 2D");
+}
+
 int main(void)
 {
+    test_projection_register();
     test_exp_log_are_partial_precision();
     test_frontend_decode();
     test_frontend_execute();

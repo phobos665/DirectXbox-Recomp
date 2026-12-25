@@ -26,6 +26,8 @@ CASES = (
     "mulps_", "addps_", "shufps_", "paddw_", "psraw_", "pextrw_",
     # fld/fstp tbyte, as the CRT loads its constants.
     "fld_m80",
+    # fcmovcc: every condition, after fcomi, cmp, `test ah, 1` and at a join.
+    "fcmov",
     # ficom/ficomp compare st0 with an integer and ficomp pops.
     "ficom",
     # EFLAGS from sahf, fcomi and comiss, read by every jcc/setcc/cmovcc,

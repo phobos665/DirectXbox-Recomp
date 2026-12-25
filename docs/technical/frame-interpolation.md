@@ -41,6 +41,14 @@ camera moved up to N units in a frame" is what to choose it from. Tony Hawk's
 Pro Skater 2X calls it with `(117, 96, 6, 3, 400)`: its camera moves up to
 about 130 units a frame.
 
+A title whose programs do not agree on where their matrices are calls
+`xbox_D3D8SetInterpAuto(bones_first, bones_count, jump)`. The projection and the
+model-view are then read off each vertex program (`nv2a_vsh_projection_register`,
+the same reading `REGISTER AUTO` uses for widescreen), and fixed-function draws are
+blended by their WORLD, VIEW and PROJECTION transforms. Only bones that a program
+indexes have to be named: 4 registers each, counted as the hardware does (the D3D
+constant plus 96). Jet Set Radio Future calls it with `(107, 84, 50)`.
+
 Best with variable refresh (`vrr`, fullscreen), where each frame is shown the
 moment it is presented. Windowed, the compositor shows the newest frame at
 each refresh of the display, which is still smoother than 60 but uneven.
@@ -100,6 +108,13 @@ straight line and turning a little off its arc: over 3 degrees in a frame, out
 by 0.03% in size, and the same for every draw, so nothing comes apart. A camera
 that turned over 45 degrees or moved past the title's `jump` is a cut.
 
+When a title keeps the camera in every object's own matrix, the translation of a
+far object sweeps a long way as the camera turns, and blending it linearly would
+pull near geometry off its arc. In the automatic mode the camera's position as the
+object sees it is blended instead, when that moved less than the translation. Level
+pieces that found no match borrow the blend of a matched draw that has the same
+world matrix, so the pieces of one level stay together.
+
 In world space the camera is all that moves a piece of the level, so those draws
 are not matched at all: each camera of a frame is paired with the nearest one of
 the frame before on the same target, and every draw takes its camera's. A level
@@ -156,6 +171,17 @@ slots fit and some are late, and are skipped.
 293-298 in-between frames shown for each 300, a redraw 0.2-0.4 ms on average, the
 game at 60.0 throughout. What is held is the demos' own camera cuts.
 
+## Results: Jet Set Radio Future
+
+2x, D3D11, mission 0220, skating with scripted input: 292-300 in-between frames
+shown for each 300 once play has settled, 99-100% of the 3D matched, a redraw
+0.2-1.1 ms on average. Mission 0230 at 3x in widescreen: 594-600 for each 300 frames.
+
+Choosing `jump`: the report says how many matched matrices moved further than it, and
+`RECOMP_INTERP_DEBUG=1` how the moves are spread. Motion tapers off below 50 here, and
+at the camera cut 98 of 107 matrices moved 50 to 100. Only a mesh's first bone is
+counted: the slots past the bones it has hold another mesh's.
+
 ## Diagnostics
 
 - The five-second report: `[INTERP] 2x: 300 frames, 300 in-between shown, 0
@@ -163,7 +189,8 @@ game at 60.0 throughout. What is held is the demos' own camera cuts.
   from its moment; blend ...`. Frames that are neither shown nor held ran past
   their vblank, so there was no wait to use.
 - `RECOMP_INTERP_DUMP=<prefix>` with `RECOMP_INTERP_DUMP_FROM=<swap>` writes
-  in-between frames as BMPs. Beside `RECOMP_HLE_D3D8_DUMP_EVERY=1` from the same
+  in-between frames as BMPs, and prints the blend each was drawn at: writing the
+  files makes frames late, so expect more than 0.5. Beside `RECOMP_HLE_D3D8_DUMP_EVERY=1` from the same
   swap, they sit between the frames either side.
 - `RECOMP_INTERP_DEBUG=1` prints the draws behind a frame held as a cut.
 - F9's overlay shows the game's frame rate and, with interpolation, what is
@@ -182,8 +209,7 @@ fourth register.
 - **Fixed-refresh displays at a rate that is not a multiple of 60** (144 Hz)
   need VRR, or a render thread that shows the state at a fixed small delay
   (the design's "model B", 3-4 weeks).
-- **Fixed-function titles** are not blended yet: their WORLD, VIEW and
-  PROJECTION transforms are named by `SetTransform` and would need no hints.
+- **Fixed-function draws** are blended in the world-space and automatic modes only.
 - **Push-buffer draws** (Burnout 2 in two places, XGRA, Breakdown) never reach
   the host as draws and cannot be redrawn.
 - **Deferred frames** (`RECOMP_HLE_D3D8_DEFER`) are not combined with this.

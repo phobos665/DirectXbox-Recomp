@@ -1,5 +1,9 @@
 [
  {
+  "start": "0x000BDAE0",
+  "note": "A constructor (it stores the vtable 0x001CDAE0) called from 0x000BE193 and never discovered: it follows the byte index of a switch table with no padding."
+ },
+ {
   "start": "0x00147FB4",
   "note": "PsCreateSystemThreadEx StartContext1 observed at runtime; decodes as a function body."
  },

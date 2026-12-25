@@ -2,7 +2,7 @@ import unittest
 from pathlib import Path
 
 from .disasm import BasicBlock, Instruction, Operand
-from .lifter import Lifter
+from .lifter import Lifter, lift_basic_block
 from .translator import FunctionTranslator
 
 
@@ -188,6 +188,34 @@ class FpuLifterTest(unittest.TestCase):
                 self.assertIn("g_fp_cc = RECOMP_FCMP_CC(g_fp_cmp);", lifted)
                 self.assertEqual(lifted.count("fp_pop();"), pops, lifted)
                 self.assertNotIn("/* FPU:", lifted)
+
+    def test_fcmovcc_is_a_conditional_move_not_a_comment(self):
+        """fcmovcc fell through to the `/* FPU: ... */` catch-all, so a
+        compiler's min() and max() returned their second argument whatever
+        the first was. Every condition, whether or not the setter is known."""
+        for cc in ("b", "e", "be", "u", "nb", "ne", "nbe", "nu"):
+            with self.subTest(cc=cc):
+                move = Instruction(8, 2, f"fcmov{cc}", "st(0), st(3)", "")
+                move.operands = [Operand(type="reg", reg="st(0)"),
+                                 Operand(type="reg", reg="st(3)")]
+                compare = Instruction(4, 2, "fcomi", "st(0), st(1)", "")
+                compare.operands = [Operand(type="reg", reg="st(0)"),
+                                    Operand(type="reg", reg="st(1)")]
+                known = lift_basic_block(
+                    Lifter(), BasicBlock(start=4, instructions=[compare, move]))[0][-1]
+                unknown = Lifter().lift_instruction(move)[0]
+                for text in (known, unknown):
+                    self.assertIn("fp_top() = g_fp_stack[(g_fp_top + 3) & 7];", text)
+                    self.assertTrue(text.startswith("if ("), text)
+                self.assertNotIn("_flags", known)
+
+    def test_stmxcsr_stores_the_reset_value(self):
+        store = Instruction(0, 7, "stmxcsr", "dword ptr [0x265150]", "0fae1d50512600")
+        store.operands = [Operand(type="mem", mem_disp=0x265150, mem_size=4)]
+
+        lifted = Lifter().lift_instruction(store)[0]
+
+        self.assertIn("MEM32(0x265150) = 0x1F80u;", lifted)
 
     def test_fxch_swaps_with_the_explicit_register(self):
         """Capstone reports fxch with both operands -- (st(0), st(i)) -- and it

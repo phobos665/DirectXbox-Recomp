@@ -192,7 +192,7 @@ def _edge_flag_plan(bb, sources, known):
                 return None
             consumer = insn
             break
-        if m.startswith("set") or m.startswith("cmov"):
+        if m.startswith(("set", "cmov", "fcmov")):
             consumer = insn
             break
         if (m in _EFLAGS_PRESERVE and not insn.is_branch and not insn.is_call
@@ -1228,6 +1228,7 @@ class FunctionTranslator:
         readers are covered by needs_cf, which also turns this on. sahf keeps
         the OF it finds, so it counts.
         """
+        from .lifter import FCMOV_CC
         for insn in instructions:
             m = insn.mnemonic
             if m == "sahf":
@@ -1239,6 +1240,8 @@ class FunctionTranslator:
                 cc = m[3:]
             elif m.startswith("cmov") and len(m) > 4:
                 cc = m[4:]
+            elif m in FCMOV_CC:
+                cc = FCMOV_CC[m]
             if cc in FunctionTranslator._MUL_FLAG_CC:
                 return True
         return False
@@ -1246,7 +1249,7 @@ class FunctionTranslator:
     @staticmethod
     def _function_needs_cf(instructions):
         """True when something in the function reads CF."""
-        from .lifter import (FLAG_SETTERS, CF_TRACKED, BT_MODIFY,
+        from .lifter import (FLAG_SETTERS, CF_TRACKED, BT_MODIFY, FCMOV_CC,
                              _EFLAGS_SETTERS, _FLAGS_UNDEFINED,
                              _BARE_STRING_COMPARES, _has_xmm_operand)
 
@@ -1262,6 +1265,8 @@ class FunctionTranslator:
                 cc = m[3:]
             elif m.startswith("cmov") and len(m) > 4:
                 cc = m[4:]
+            elif m in FCMOV_CC:
+                cc = FCMOV_CC[m]
             # lahf copies CF into AH bit 0, so it is a carry reader wherever a
             # jb would be one.
             if ((cc in FunctionTranslator._CARRY_CC or m == "lahf")
@@ -1771,7 +1776,7 @@ class FunctionTranslator:
         # they are lifted, the bare ones), with or without a jcc after them.
         has_conditionals = any(
             insn.is_cond_jump or insn.mnemonic.startswith("set")
-            or insn.mnemonic.startswith("cmov")
+            or insn.mnemonic.startswith(("cmov", "fcmov"))
             or "cmps" in insn.mnemonic or "scas" in insn.mnemonic
             for insn in instructions)
         if has_conditionals:

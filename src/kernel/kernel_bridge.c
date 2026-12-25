@@ -1087,8 +1087,11 @@ static void bridge_NtAllocateVirtualMemory(void)
     static int va_64k = -1;
     if (va_64k < 0)
         va_64k = xbox_EnvSwitch("RECOMP_VA_64K", 0);
-    if (va_64k)
-        size = (size + 0xFFFu) & ~0xFFFu;
+    /* The region is whole pages, and the title is told so: it may protect it
+     * (Jet Set Radio Future makes its loaded files read-only), which on the
+     * host takes the last page with it, tail and all. Handed out unrounded,
+     * that tail held somebody else's small block. */
+    size = (size + 0xFFFu) & ~0xFFFu;
     uint32_t xbox_va = xbox_HeapAlloc(size, va_64k ? 0x10000u : 4096u);
     if (!xbox_va && (alloc_type & 0x2000) && !(alloc_type & 0x1000)) {
         /* A pure reservation too big for the heap. Take it from the mapped
@@ -2703,6 +2706,7 @@ static void bridge_MmSetAddressProtect(void)
                 addr, addr + size, prot);
     }
     xbox_MmSetAddressProtect(XBOX_TO_NATIVE(addr), size, prot);
+    xbox_HeapProtectNote(addr, size, (prot & 0x44u) != 0);
     g_eax = 0;
 }
 
@@ -9541,11 +9545,23 @@ static void bridge_NtProtectVirtualMemory(void)
     uint32_t size    = size_ptr ? BRIDGE_MEM32(size_ptr) : 0;
     DWORD old = 0;
 
+    /* The first 64: a protection the title leaves behind on memory it frees
+     * is found from here. */
+    static int said;
+    if (said < 64) {
+        said++;
+        fprintf(stderr, "  [KERNEL] NtProtectVirtualMemory: 0x%08X..0x%08X protect 0x%X\n",
+                base_va, base_va + size, new_prot);
+    }
+
 #ifdef _WIN32
     if (VirtualProtect(XBOX_TO_NATIVE(base_va), size, (DWORD)new_prot, &old)) {
 #else
     if (w32_guest_protect(XBOX_TO_NATIVE(base_va), size, (DWORD)new_prot, &old)) {
 #endif
+        /* PAGE_READWRITE and PAGE_EXECUTE_READWRITE, under any of the cache
+         * and guard modifiers in the higher bits. */
+        xbox_HeapProtectNote(base_va, size, (new_prot & 0x44u) != 0);
         if (old_ptr)
             BRIDGE_MEM32(old_ptr) = (uint32_t)old;
         g_eax = 0;  /* STATUS_SUCCESS */

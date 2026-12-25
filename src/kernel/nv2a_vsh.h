@@ -222,6 +222,17 @@ void nv2a_vsh_execute(const NV2AVshProgram *program,
  */
 uint8_t nv2a_vsh_output_write_mask(const NV2AVshDstOperand *dst);
 
+/* The constant register holding the first row of the matrix a program
+ * projects its position with, worked out from the program: oPos.x comes from
+ * a dot product with c[n] and oPos.w from one with c[n+3], directly or
+ * through temporaries. n, or -1 for a program that does no such thing, which
+ * places its vertices on the screen itself.
+ *
+ * modelview (may be NULL) gets the register of the matrix before it: what the
+ * position that is projected was itself dotted with, or -1 when it is the
+ * vertex's own, or came through an indexed matrix (a bone). */
+int nv2a_vsh_projection_register(const NV2AVshProgram *program, int *modelview);
+
 #ifdef __cplusplus
 }
 #endif

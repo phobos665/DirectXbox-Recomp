@@ -1305,9 +1305,15 @@ def _make_lahf_value(flag_setter, flag_ops):
     return "(uint8_t)(0x02 | " + " | ".join(parts) + ")"
 
 
+# fcmovcc -> the jcc suffix that tests the same EFLAGS. The x87 form has its
+# own spellings: nb and nbe for ae and a, u and nu for the parity flag.
+FCMOV_CC = {"fcmovb": "b", "fcmovnb": "ae", "fcmove": "e", "fcmovne": "ne",
+            "fcmovbe": "be", "fcmovnbe": "a", "fcmovu": "p", "fcmovnu": "np"}
+
+
 def _make_cmovcc_cond(cmov_mnemonic, flag_setter, flag_ops):
-    """Generate the condition expression for a CMOVcc instruction."""
-    cc = cmov_mnemonic[4:]
+    """Generate the condition expression for a CMOVcc or FCMOVcc instruction."""
+    cc = FCMOV_CC.get(cmov_mnemonic) or cmov_mnemonic[4:]
     jcc = "j" + cc
     result = _make_condition(jcc, flag_setter, flag_ops)
     if result:
@@ -2145,6 +2151,12 @@ class Lifter:
             # comment-only lift is how the conformance suite reports a
             # silently dropped instruction.
             return ["(void)0; /* emms - empty MMX state */"]
+        if m == "stmxcsr" and ops and ops[0].type == "mem":
+            # The reset value: every exception masked, round to nearest, which
+            # is how lifted code runs. Titles read it to check the rounding
+            # mode (Jet Set Radio Future's matrix code refuses any other);
+            # dropped, they read whatever the variable held.
+            return [f"MEM32({_fmt_mem(ops[0])}) = 0x1F80u; /* stmxcsr {insn.op_str} */"]
         if m in ("xlat", "xlatb"):
             # AL indexes the byte table at EBX. With an address-size override,
             # the effective offset is calculated and wrapped at 16 bits.
@@ -4599,8 +4611,18 @@ class Lifter:
             return self._st_expr(self._st_index(op.reg))
         return "fp_st1()"
 
+    def _fcmov_stmt(self, insn, cond):
+        """`fcmovcc st(0), st(i)` as C, given the condition."""
+        src = self._st_expr(self._st_index(insn.operands[-1].reg))
+        return f"if ({cond}) fp_top() = {src}; /* {insn.mnemonic} {insn.op_str} */"
+
     def _lift_fpu(self, insn, m, ops):
         """Basic FPU instruction translation using double locals."""
+        # Reached when the instruction that set the flags is not known here;
+        # `_flags /* m` is the text the per-edge flag plan looks for.
+        if m in FCMOV_CC and ops:
+            return [self._fcmov_stmt(insn, f"_flags /* {m} */")]
+
         # FPU is complex. We translate common patterns to double operations.
         # Full accuracy would require an x87 stack emulator.
 
@@ -5110,6 +5132,17 @@ def lift_basic_block(lifter, bb, flag_state=None):
                     f"if ({cond}) "
                     + _fmt_operand_write(curr.operands[0], src)
                     + f" /* {curr.mnemonic} */")
+                i += 1
+                continue
+
+        # fcmovcc: the x87 min/max/clamp idiom is `fcom; fnstsw ax; test ah, 1;
+        # fcmove st, st(1)`. It used to be emitted as a comment, so the move
+        # never happened and min() returned whichever argument came second.
+        if curr.mnemonic in FCMOV_CC and last_flag_setter:
+            cond = _make_cmovcc_cond(
+                curr.mnemonic, last_flag_setter, last_flag_ops)
+            if cond:
+                stmts.append(lifter._fcmov_stmt(curr, cond))
                 i += 1
                 continue
 

@@ -226,6 +226,24 @@ def cases():
             add(f"{cmp}_j{cc}", pre + _jump(cc))
             add(f"{cmp}_set{cc}", pre + _set(cc))
             add(f"{cmp}_cmov{cc}", pre + _cmov(cc))
+    # fcmovcc, after each kind of flag setter it is paired with. fcom through
+    # `test ah, 1` is the min()/max() a compiler writes for the Xbox's CPU;
+    # the joins are the case where the setter is on the edges, not above it.
+    for cc in ("b", "e", "be", "u", "nb", "ne", "nbe", "nu"):
+        for i in (1, 3):
+            add(f"fcmov_{cc}_fcomi_st{i}",
+                six + ["fcomi st, st(1)", f"fcmov{cc} st, st({i})"])
+        add(f"fcmov_{cc}_cmp", two + ["mov ecx, dword ptr [eax+12]",
+                                      "cmp ecx, dword ptr [eax+28]",
+                                      f"fcmov{cc} st, st(1)"])
+        if cc in ("e", "ne"):
+            add(f"fcmov_{cc}_test_ah", two + ["fcom st(1)", "xor eax, eax",
+                "fnstsw ax", "test ah, 1", f"fcmov{cc} st, st(1)",
+                "fxch st(1)", "fstp st(0)", "xor eax, eax"])
+        add(f"fcmov_{cc}_join", two + [
+            "mov ecx, dword ptr [eax+12]", "mov edx, dword ptr [eax+28]",
+            "test ecx, 1", "je other", "cmp ecx, edx", "jmp join",
+            "other: cmp edx, ecx", f"join: fcmov{cc} st, st(1)"])
     add("fcomi_then_ftst", two + ["fcomi st, st(1)", "ftst"] + _set("a"))
 
     # SSE: [0..15] four floats a, [16..31] four floats b, [32..63] output.

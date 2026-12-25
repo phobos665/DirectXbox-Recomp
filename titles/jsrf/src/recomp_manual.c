@@ -23,6 +23,7 @@
 #include <stddef.h>   /* ptrdiff_t: not in stdlib.h off MSVC */
 #include <stdlib.h>   /* getenv, exit: the spin verdict below */
 #include <string.h>   /* strcmp: RECOMP_ICALL_FATAL */
+#include <math.h>
 
 /* One diagnostic report, one piece.
  *
@@ -106,6 +107,160 @@ extern uint32_t g_xbox_code_hi;
 /* g_icall_dispatch_form: recomp_cpu.h. */
 
 /* ── Manual function overrides ─────────────────────────────── */
+
+/* ── Starting on any mission ───────────────────────────────── */
+
+static uint32_t *jsrf_mem(uint32_t va)
+{
+    return (uint32_t *)((uintptr_t)va + g_xbox_mem_offset);
+}
+
+/* sub_0004ABA0(this in ecx): the mission director's first state, which asks for
+ * the files of mission this+0x58, chapter << 16 | number (mssn0210.bin is
+ * 0x0002000A). Reason for the override: to check a level without playing up to
+ * it. RECOMP_JSRF_MISSION=0210 puts that mission in place of the one a new game
+ * starts on (0101); without the switch this only logs each mission once. */
+extern void sub_0004ABA0_gen(void);
+void sub_0004ABA0(void)
+{
+    static uint32_t last;
+    static int used;
+    uint32_t *mission = jsrf_mem(g_ecx + 0x58);
+
+    if (!used && *mission == 0x00010001u) {
+        const char *want = getenv("RECOMP_JSRF_MISSION");
+
+        used = 1;
+        if (want && *want) {
+            int n = atoi(want);
+            *mission = (uint32_t)(n / 100) << 16 | (uint32_t)(n % 100);
+        }
+    }
+    if (*mission != last) {
+        last = *mission;
+        fprintf(stderr, "[JSRF] mission %02u%02u\n", (unsigned)(last >> 16),
+                (unsigned)(last & 0xFFFF));
+    }
+    sub_0004ABA0_gen();
+}
+
+/* sub_00078B50(player, controller): opens the pause menu. Bit 0 of the game's
+ * variable 0x1B3 says it has Change Characters and Save on; the player's update
+ * sets that while they stand on the garage's marker. Reason for the override: to
+ * check saving from a script, which cannot steer there.
+ * RECOMP_JSRF_SAVE_ANYWHERE=1 sets the bit; without it nothing changes. */
+extern void sub_00078B50_gen(void);
+void sub_00078B50(void)
+{
+    const char *on = getenv("RECOMP_JSRF_SAVE_ANYWHERE");
+
+    if (on && *on == '1')
+        *jsrf_mem(*jsrf_mem(0x0022FCE0u) + 0x7868u + 0x1B3u * 4u) |= 1u;
+    sub_00078B50_gen();
+}
+
+/* ── The widescreen camera ─────────────────────────────────── */
+
+/*
+ * The game has no 16:9 mode: it reads the console's video flags only to choose
+ * between 480i, 480p and 60 Hz. So widescreen here widens its camera (Hor+).
+ *
+ * xboxrecomp src/d3d/d3d8_xbox.h:
+ */
+extern float xbox_D3D8ClaimHorPlus(void);
+extern void  xbox_D3D8SetInterpAuto(int bones_first, int bones_count, float jump);
+
+static float jsrf_memf(uint32_t va)
+{
+    float f;
+    memcpy(&f, jsrf_mem(va), sizeof f);
+    return f;
+}
+
+static void jsrf_set_memf(uint32_t va, float f)
+{
+    memcpy(jsrf_mem(va), &f, sizeof f);
+}
+
+/* How much wider than 4:3 the picture is: 1 without widescreen. */
+static float jsrf_wider(void)
+{
+    static float wider;
+
+    if (wider == 0.0f) {
+        float factor = xbox_D3D8ClaimHorPlus();
+        wider = factor > 0.0f ? 1.0f / factor : 1.0f;
+        if (wider != 1.0f)
+            fprintf(stderr, "[JSRF] camera %.4g times wider (widescreen)\n", (double)wider);
+    }
+    return wider;
+}
+
+/* sub_00153FE0(camera, angle, near, far): the one place a lens is chosen. From
+ * the horizontal angle (0x10000 a turn) it works out the projection, the planes
+ * the game culls with and the scale it turns world into screen positions with.
+ * Reason for the override: to open the angle for a wider screen, which carries
+ * all three with it.
+ *
+ * camera+0x60 is a pixel aspect ratio the game leaves at 1. The projection and
+ * the culling take it as "the height counts for this much", so 1/wider keeps
+ * the vertical view what it was; the screen scale at 0x00264EF0 multiplies by
+ * it where it should divide, so that is put right after. The angle is stored
+ * at camera+0x48, which the game reads back to set the same lens again. */
+extern void sub_00153FE0_gen(void);
+void sub_00153FE0(void)
+{
+    uint32_t camera = *jsrf_mem(g_esp + 4), angle = *jsrf_mem(g_esp + 8);
+    float wider = jsrf_wider();
+    static int said;
+
+    /* For frame interpolation: the skinned programs index their bones from
+     * c11 (107 as the hardware counts) and every other matrix is read off the
+     * program or the draw. Further than 50 units in a frame, a skater being
+     * about 13 tall, is a cut. */
+    if (!said) {
+        said = 1;
+        xbox_D3D8SetInterpAuto(107, 84, 50.0f);
+    }
+
+    if (wider == 1.0f) {
+        sub_00153FE0_gen();
+        return;
+    }
+    {
+        double turn = 6.283185307179586 / 65536.0;
+        double half = atan(tan((double)(int32_t)angle * 0.5 * turn) * wider);
+
+        *jsrf_mem(g_esp + 8) = (uint32_t)(int32_t)floor(2.0 * half / turn + 0.5);
+        jsrf_set_memf(camera + 0x60, 1.0f / wider);
+        sub_00153FE0_gen();
+        jsrf_set_memf(0x00264EF0u, jsrf_memf(0x00264EF0u) * wider * wider);
+        *jsrf_mem(camera + 0x48) = angle;
+    }
+}
+
+/* sub_00151330 and sub_00151840 draw one quad over the whole screen, which
+ * darkens what the stencil says is in shadow. Reason for the overrides: the
+ * renderer cannot measure a quad drawn vertex by vertex (Begin / End), so in
+ * widescreen it kept it at 4:3 with the rest of the 2D, and shadows stopped
+ * short of both sides of the picture.
+ *
+ * xboxrecomp src/d3d/d3d8_xbox.h; 0 is XBOX_D3D8_2D_AUTO, 1 STRETCH. */
+extern void xbox_D3D8SetTwoDPlacement(int placement, uint32_t tag);
+extern void sub_00151330_gen(void);
+extern void sub_00151840_gen(void);
+void sub_00151330(void)
+{
+    xbox_D3D8SetTwoDPlacement(1, 0x00151330u);
+    sub_00151330_gen();
+    xbox_D3D8SetTwoDPlacement(0, 0);
+}
+void sub_00151840(void)
+{
+    xbox_D3D8SetTwoDPlacement(1, 0x00151840u);
+    sub_00151840_gen();
+    xbox_D3D8SetTwoDPlacement(0, 0);
+}
 
 /*
  * Return a function pointer to override the given Xbox VA, or NULL

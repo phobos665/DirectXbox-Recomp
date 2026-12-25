@@ -1,9 +1,58 @@
 # Third title: Jet Set Radio Future, XDK 4134
 
-Started 20 September 2026. **Not running yet**: it boots, creates its D3D
-device, and then hangs in its own allocator. Two things that were wrong were
-wrong in the toolkit rather than in this title, which is the point of a third
-XDK.
+Started 20 September 2026; missions play at 60 fps with sound since December 2026.
+Most of what stood in the way was wrong in the toolkit rather than in this title,
+which is the point of a third XDK.
+
+---
+
+## State, December 2026
+
+**Works:** boot, title screen, New Game, and the missions reached with the mission
+switch, driven with scripted input: 18 of them in one sweep, none crashed, no
+unresolved indirect call, 59.8-60.2 fps. The pause menu, map, GG-notebook and
+Change Characters. Saving, and loading that save in a new run. Widescreen
+(Hor+), frame interpolation at 2x and 3x, and internal resolution at 2x and 4x (mission 0220,
+D3D11, held at 60 on an RTX 4070 Ti).
+
+**Not checked:** a playthrough past the first conversation in the garage, a VS match (its
+setup screens work, and then wait for a second controller), boss fights, and sound by ear.
+
+**Saving.** Save and Change Characters are greyed out in the pause menu unless bit 0 of the
+game's variable 0x1B3 is set, which the player's update does while they touch a marker
+(`player+0x2C4`, in `sub_00080BD0`). `RECOMP_JSRF_SAVE_ANYWHERE=1` sets it as the menu opens,
+for scripts that cannot steer to the marker; walking up to it has not been checked. Yes/No
+questions start on No. The save is `UDATA/5345000a/99271B32E8BB/JSRFDATA.SAV`; to load it in
+another scripted run, give `run_title.py` `--keep-saves`. The title menu skips Load Game
+while there is no save.
+
+The 4 buffers `[AUDIO] health` calls silent in every run hold 64 bytes of zeros, started
+once at boot. Nothing is missing there.
+
+**Scripting the title menu:** the first Start skips the logo's animation and a second opens
+the menu, at about 20 and 21 seconds when the logos were skipped.
+
+**Reaching a mission.** `RECOMP_JSRF_MISSION=0220` makes New Game start that mission
+(`mssnCCNN` on the disc). 0090 is the title screen and 0101 is where New Game goes. Not
+every number exists: the game waits for ever on one that does not (0650).
+
+**The stages** are fixed-function scenery with the camera in the WORLD transform (VIEW is
+the identity), and skinned programs with their bones indexed from c11. The programs do not
+agree on where the projection is, which is why the title uses the two automatic modes:
+`recomp_title_widescreen(HOR_PLUS REGISTER AUTO)` and `xbox_D3D8SetInterpAuto`.
+
+"Now Loading" is a 3D model exactly 4:3 wide, so it has black sides in widescreen.
+
+### What the toolkit had wrong
+
+| Seen | Cause |
+| --- | --- |
+| Stopped on the first logo | `fcmovcc` was dropped by the lifter, so x87 code that picks between two values kept the first |
+| Fault in a later allocation | Allocations were not whole pages, and freeing left a read-only protection behind |
+| A whole district missing | X1R5G5B5 was sampled with its unused bit as alpha. A cloud shadow in that format, multiplied over the district, made alpha 0 and the alpha test threw away 121 draws |
+| Black wedges while skating | 4134 sets a program's start *before* it loads the program. A pushed program was read when it was set, so the draw ran the one before it. It is read when drawn now |
+| Models missing late in a level | The shader table held 128 programs; this title makes 154. It holds 512 |
+| Cars squeezed and cut at the old 4:3 edge in widescreen | Their programs keep the projection in another register, so they were taken for 2D |
 
 ---
 
@@ -82,6 +131,11 @@ Seeded in `config/seeds/5345000A.json` with that chain as its note. The
 `[STUB]`, the exception and the E_FAIL are all gone.
 
 ---
+
+## The September bring-up, as it was written
+
+What follows is the investigation as it stood in September 2026, kept for its method. The
+title no longer stops at any of these places.
 
 ## Where it stops
 
