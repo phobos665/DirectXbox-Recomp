@@ -10,14 +10,21 @@ which is the point of a third XDK.
 
 **Works:** boot, title screen, New Game, and the missions reached with the mission
 switch, driven with scripted input: 18 of them in one sweep, none crashed, no
-unresolved indirect call, 59.8-60.2 fps. The pause menu, map and GG-notebook. Widescreen
+unresolved indirect call, 59.8-60.2 fps. The pause menu, map, GG-notebook and
+Change Characters. Saving, and loading that save in a new run. Widescreen
 (Hor+), frame interpolation at 2x and 3x, and internal resolution at 2x and 4x (mission 0220,
 D3D11, held at 60 on an RTX 4070 Ti).
 
-**Not checked:** a playthrough past the first conversation in the garage, saving and
-loading, a VS match (its setup screens work, and then wait for a second controller),
-boss fights, and sound by ear. Save is greyed out in the pause menu until the story
-unlocks it, and the mission switch skips that; Load Game is skipped while there is no save.
+**Not checked:** a playthrough past the first conversation in the garage, a VS match (its
+setup screens work, and then wait for a second controller), boss fights, and sound by ear.
+
+**Saving.** Save and Change Characters are greyed out in the pause menu unless bit 0 of the
+game's variable 0x1B3 is set, which the player's update does while they touch a marker
+(`player+0x2C4`, in `sub_00080BD0`). `RECOMP_JSRF_SAVE_ANYWHERE=1` sets it as the menu opens,
+for scripts that cannot steer to the marker; walking up to it has not been checked. Yes/No
+questions start on No. The save is `UDATA/5345000a/99271B32E8BB/JSRFDATA.SAV`; to load it in
+another scripted run, give `run_title.py` `--keep-saves`. The title menu skips Load Game
+while there is no save.
 
 The 4 buffers `[AUDIO] health` calls silent in every run hold 64 bytes of zeros, started
 once at boot. Nothing is missing there.

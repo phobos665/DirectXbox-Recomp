@@ -144,6 +144,21 @@ void sub_0004ABA0(void)
     sub_0004ABA0_gen();
 }
 
+/* sub_00078B50(player, controller): opens the pause menu. Bit 0 of the game's
+ * variable 0x1B3 says it has Change Characters and Save on; the player's update
+ * sets that while they stand on the garage's marker. Reason for the override: to
+ * check saving from a script, which cannot steer there.
+ * RECOMP_JSRF_SAVE_ANYWHERE=1 sets the bit; without it nothing changes. */
+extern void sub_00078B50_gen(void);
+void sub_00078B50(void)
+{
+    const char *on = getenv("RECOMP_JSRF_SAVE_ANYWHERE");
+
+    if (on && *on == '1')
+        *jsrf_mem(*jsrf_mem(0x0022FCE0u) + 0x7868u + 0x1B3u * 4u) |= 1u;
+    sub_00078B50_gen();
+}
+
 /* ── The widescreen camera ─────────────────────────────────── */
 
 /*
