@@ -377,6 +377,15 @@ static void test_convert_linear(void)
         CHECK("has_conversion A2R10G10B10", d3d8_format_has_conversion(D3DFMT_A2R10G10B10));
     }
 
+    /* X1R5G5B5: alpha is 1 whatever the X bit holds, colours untouched */
+    {
+        uint16_t s[2] = { 0x1234u, 0xFFFFu }, d[2] = { 0, 0 };
+        d3d8_convert_linear_pixels(D3DFMT_X1R5G5B5, 2, 1, (const BYTE *)s, (BYTE *)d, 0);
+        CHECK("has_conversion X1R5G5B5", d3d8_format_has_conversion(D3DFMT_X1R5G5B5));
+        CHECK("no conv A1R5G5B5", !d3d8_format_has_conversion(D3DFMT_A1R5G5B5));
+        CHECK("X1R5G5B5 alpha 1", d[0] == 0x9234u && d[1] == 0xFFFFu);
+    }
+
     /* L6V5U5 sign extension: V=0x10 (=-16), U=0x10, L=0x20.
      * word = (U<<11)|(L<<5)|V = (0x10<<11)|(0x20<<5)|0x10 */
     {
