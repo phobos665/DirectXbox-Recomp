@@ -15,7 +15,7 @@ judged against that.
 document files under W5. What section 4 classifies as game-specific is now something a
 title's project *declares* rather than something a player has to choose: W4b ("knowing a
 title has no 16:9 mode") and W5b ("which register holds the projection") are one line in
-the title's CMakeLists, `recomp_title_widescreen(NATIVE | HOR_PLUS [REGISTER n])`, or
+the title's CMakeLists, `recomp_title_widescreen(NATIVE | HOR_PLUS [REGISTER n | AUTO])`, or
 implied by the title's code calling `xbox_D3D8ClaimHorPlus`. The player has one
 `widescreen` switch and the runtime resolves what it means for the title being run
 (`recomp_widescreen_resolve` in `src/config/recomp_config.c`; the table is in

@@ -152,6 +152,14 @@ static float      g_jump;
 static int        g_auto;
 #define KEEPS_PROJ           (g_proj >= 0 || g_auto)
 static double     g_move_max;                    /* the camera, in one frame */
+/* Automatic mode: how far matched matrices moved, those over g_jump too, or
+ * the report could never say that g_jump is too small. */
+static const double MOVE_STEP[] = { 1, 5, 10, 15, 25, 50, 100, 200, 400 };
+#define MOVE_STEPS (sizeof MOVE_STEP / sizeof *MOVE_STEP)
+static unsigned long g_moves[MOVE_STEPS + 1], g_moves_all, g_moves_over;
+/* Off for a mesh's later bones: the slots past the ones it has hold another
+ * mesh's, and how far those are apart is not motion. */
+static int           g_moves_count = 1;
 static InterpList g_list[2];
 static int        g_cur;                         /* the list being kept */
 static Prepared  *g_prep;                        /* g_groups a draw of the current list */
@@ -662,7 +670,7 @@ static void prepare_group(Prepared *p, const float *a, const float *b, int *cut)
          * turns, this. Whichever moved less is the one that goes in a
          * straight line; the other goes round. */
         double m[2][9], at[2][3], dc = 0.0;
-        int s, i, k;
+        int s, i, k, flat = 0;
 
         for (s = 0; s < 2; s++) {
             const float *g = s ? b : a;
@@ -673,6 +681,7 @@ static void prepare_group(Prepared *p, const float *a, const float *b, int *cut)
                 for (k = 0; k < 3; k++)
                     m[s][i * 3 + k] = g[i * 4 + k];
             d = det3(m[s]);
+            flat |= fabs(d) < 1e-12;             /* no place to see it from */
             for (k = 0; k < 3; k++) {
                 memcpy(x, m[s], sizeof x);
                 for (i = 0; i < 3; i++)
@@ -688,14 +697,23 @@ static void prepare_group(Prepared *p, const float *a, const float *b, int *cut)
             dc += v * v;
         }
         dc = sqrt(dc);
-        if (dc < dt) {
+        if (dc < dt && !flat) {
             memcpy(p->ta, at[0], sizeof p->ta);
             memcpy(p->tb, at[1], sizeof p->tb);
             p->seen = 1;
             dt = dc;
         }
-        if (dot >= MAX_TURN_COS && dt <= g_jump && dt > g_move_max)
-            g_move_max = dt;
+        if (dot >= MAX_TURN_COS && g_moves_count) {
+            size_t n = 0;
+            while (n < MOVE_STEPS && dt > MOVE_STEP[n])
+                n++;
+            g_moves[n]++;
+            g_moves_all++;
+            if (dt > g_jump)
+                g_moves_over++;
+            else if (dt > g_move_max)
+                g_move_max = dt;
+        }
     }
     if (dot < MAX_TURN_COS ||
         dt > (g_jump > 0.0f ? (double)g_jump : MAX_MOVE * fmax(da, db) + 1e-3)) {
@@ -1030,8 +1048,10 @@ static int prepare_frame(void)
                     /* A bone past the ones a mesh has holds another's: only
                      * the first says the whole mesh jumped. */
                     g_prep[i * g_groups + g].ok = 0;
+                    g_moves_count = g == 0;
                     if ((d->groups >> g) & 1u)
                         prepare_group(&g_prep[i * g_groups + g], a + g * 16, b + g * 16, &jump);
+                    g_moves_count = 1;
                     if (jump && g == 0)
                         d->cut = 1;
                     continue;
@@ -1282,7 +1302,20 @@ static long long gate_idle(long long now, long long release)
         if (hle_d3d8_capture_active() || hle_d3d8_movie_layer_shown())
             g_held_other++;
         else
+        {
+            unsigned long was[MOVE_STEPS + 1], over = g_moves_over;
+            memcpy(was, g_moves, sizeof was);
             g_frame_ok = prepare_frame();
+            /* Which frames went over the limit, and whether all of them did
+             * (a cut) or the tail did (the limit is too low). */
+            if (g_moves_over - over > 50 && getenv("RECOMP_INTERP_DEBUG")) {
+                size_t n;
+                fprintf(stderr, "[INTERP]   frame before swap %lu:", g_swaps + 1);
+                for (n = 0; n < MOVE_STEPS; n++)
+                    fprintf(stderr, " <=%g: %lu", MOVE_STEP[n], g_moves[n] - was[n]);
+                fprintf(stderr, " more: %lu\n", g_moves[MOVE_STEPS] - was[MOVE_STEPS]);
+            }
+        }
     }
     if (!g_frame_ok || span <= g_qpf / 1000 || span > g_qpf / 10)
         return 0;
@@ -1480,7 +1513,20 @@ void hle_d3d8_interp_report(void)
             g_redraws ? g_off_ms_sum / (double)g_redraws : 0.0, g_off_ms_max,
             g_redraws ? g_alpha_sum / (double)g_redraws : 0.0,
             g_on ? "" : " (off)");
-    if (g_world || g_auto)
+    if (g_auto) {
+        fprintf(stderr, "[INTERP]   matrices moved up to %.4g units in a frame; %lu of "
+                "%lu moved over %.4g and were cut\n", g_move_max, g_moves_over,
+                g_moves_all, (double)g_jump);
+        if (getenv("RECOMP_INTERP_DEBUG")) {
+            size_t n;
+            fprintf(stderr, "[INTERP]   moves:");
+            for (n = 0; n < MOVE_STEPS; n++)
+                fprintf(stderr, " <=%g: %lu", MOVE_STEP[n], g_moves[n]);
+            fprintf(stderr, " more: %lu\n", g_moves[MOVE_STEPS]);
+        }
+        memset(g_moves, 0, sizeof g_moves);
+        g_moves_all = g_moves_over = 0;
+    } else if (g_world)
         fprintf(stderr, "[INTERP]   the camera moved up to %.4g units in a frame (over "
                 "%.4g is a cut)\n", g_move_max, (double)g_jump);
     fflush(stderr);

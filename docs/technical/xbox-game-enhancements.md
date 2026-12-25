@@ -83,6 +83,7 @@ title's project has said:
 |---|---|
 | `recomp_title_widescreen(NATIVE [REGISTER n])` in its CMakeLists | The flag and 16:9. No Hor+. |
 | `recomp_title_widescreen(HOR_PLUS [REGISTER n])` | The flag, 16:9, and c[n] scaled by 0.75. |
+| `recomp_title_widescreen(HOR_PLUS REGISTER AUTO)` | The same, with the projection read off each vertex program: for a title whose programs keep it in different registers (Jet Set Radio Future). A program whose projection cannot be read is treated as 2D. |
 | Its code calls `xbox_D3D8ClaimHorPlus()` | The flag, 16:9, and 0.75 handed to the title; no register is scaled. The claim is the declaration, so nothing else is needed. |
 | Nothing | As `NATIVE`, with a line in the log saying nobody has said. |
 | `recomp_add_launcher(... NO_WIDESCREEN)` | The launcher does not offer it. |

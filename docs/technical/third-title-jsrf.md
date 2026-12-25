@@ -1,9 +1,42 @@
 # Third title: Jet Set Radio Future, XDK 4134
 
-Started 20 September 2026. **Not running yet**: it boots, creates its D3D
-device, and then hangs in its own allocator. Two things that were wrong were
-wrong in the toolkit rather than in this title, which is the point of a third
-XDK.
+Started 20 September 2026; missions play at 60 fps with sound since December 2026.
+Most of what stood in the way was wrong in the toolkit rather than in this title,
+which is the point of a third XDK.
+
+---
+
+## State, December 2026
+
+**Works:** boot, title screen, New Game, and the missions reached with the mission
+switch, driven with scripted input: 18 of them in one sweep, none crashed, no
+unresolved indirect call, 59.8-60.2 fps. Widescreen (Hor+) and frame interpolation.
+
+**Not checked:** a playthrough from New Game, the VS modes from their own menu,
+saving and loading, boss fights, and sound by ear. In-mission, 4 of the 13 sound
+buffers used were never heard, and why is not known.
+
+**Reaching a mission.** `RECOMP_JSRF_MISSION=0220` makes New Game start that mission
+(`mssnCCNN` on the disc). 0090 is the title screen and 0101 is where New Game goes. Not
+every number exists: the game waits for ever on one that does not (0650).
+
+**The stages** are fixed-function scenery with the camera in the WORLD transform (VIEW is
+the identity), and skinned programs with their bones indexed from c11. The programs do not
+agree on where the projection is, which is why the title uses the two automatic modes:
+`recomp_title_widescreen(HOR_PLUS REGISTER AUTO)` and `xbox_D3D8SetInterpAuto`.
+
+"Now Loading" is a 3D model exactly 4:3 wide, so it has black sides in widescreen.
+
+### What the toolkit had wrong
+
+| Seen | Cause |
+| --- | --- |
+| Stopped on the first logo | `fcmovcc` was dropped by the lifter, so x87 code that picks between two values kept the first |
+| Fault in a later allocation | Allocations were not whole pages, and freeing left a read-only protection behind |
+| A whole district missing | X1R5G5B5 was sampled with its unused bit as alpha. A cloud shadow in that format, multiplied over the district, made alpha 0 and the alpha test threw away 121 draws |
+| Black wedges while skating | 4134 sets a program's start *before* it loads the program. A pushed program was read when it was set, so the draw ran the one before it. It is read when drawn now |
+| Models missing late in a level | The shader table held 128 programs; this title makes 154. It holds 512 |
+| Cars squeezed and cut at the old 4:3 edge in widescreen | Their programs keep the projection in another register, so they were taken for 2D |
 
 ---
 
@@ -82,6 +115,11 @@ Seeded in `config/seeds/5345000A.json` with that chain as its note. The
 `[STUB]`, the exception and the E_FAIL are all gone.
 
 ---
+
+## The September bring-up, as it was written
+
+What follows is the investigation as it stood in September 2026, kept for its method. The
+title no longer stops at any of these places.
 
 ## Where it stops
 
