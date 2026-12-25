@@ -201,11 +201,11 @@ void sub_00153FE0(void)
 
     /* For frame interpolation: the skinned programs index their bones from
      * c11 (107 as the hardware counts) and every other matrix is read off the
-     * program or the draw. Further than 25 units in a frame, a skater being
+     * program or the draw. Further than 50 units in a frame, a skater being
      * about 13 tall, is a cut. */
     if (!said) {
         said = 1;
-        xbox_D3D8SetInterpAuto(107, 84, 25.0f);
+        xbox_D3D8SetInterpAuto(107, 84, 50.0f);
     }
 
     if (wider == 1.0f) {
