@@ -10,11 +10,20 @@ which is the point of a third XDK.
 
 **Works:** boot, title screen, New Game, and the missions reached with the mission
 switch, driven with scripted input: 18 of them in one sweep, none crashed, no
-unresolved indirect call, 59.8-60.2 fps. Widescreen (Hor+) and frame interpolation.
+unresolved indirect call, 59.8-60.2 fps. The pause menu, map and GG-notebook. Widescreen
+(Hor+), frame interpolation at 2x and 3x, and internal resolution at 2x and 4x (mission 0220,
+D3D11, held at 60 on an RTX 4070 Ti).
 
-**Not checked:** a playthrough from New Game, the VS modes from their own menu,
-saving and loading, boss fights, and sound by ear. In-mission, 4 of the 13 sound
-buffers used were never heard, and why is not known.
+**Not checked:** a playthrough past the first conversation in the garage, saving and
+loading, a VS match (its setup screens work, and then wait for a second controller),
+boss fights, and sound by ear. Save is greyed out in the pause menu until the story
+unlocks it, and the mission switch skips that; Load Game is skipped while there is no save.
+
+The 4 buffers `[AUDIO] health` calls silent in every run hold 64 bytes of zeros, started
+once at boot. Nothing is missing there.
+
+**Scripting the title menu:** the first Start skips the logo's animation and a second opens
+the menu, at about 20 and 21 seconds when the logos were skipped.
 
 **Reaching a mission.** `RECOMP_JSRF_MISSION=0220` makes New Game start that mission
 (`mssnCCNN` on the disc). 0090 is the title screen and 0101 is where New Game goes. Not
