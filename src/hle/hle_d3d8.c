@@ -1201,7 +1201,7 @@ static void shadow_create(uint32_t pp_va)
  * XbVertexShader.h, VshHandleIsVertexShader). FVF bits are the PC's, so an
  * FVF code goes to the host as it is. A program is created on the host when
  * the title creates it, and found again here by its guest handle. */
-#define SHADOW_MAX_PROGRAMS 128
+#define SHADOW_MAX_PROGRAMS 512   /* Jet Set Radio Future creates 154 at start-up */
 
 enum { SHADER_DECLARATION, SHADER_HOST_PROGRAM, SHADER_NOT_REPLAYED };
 
@@ -1420,6 +1420,7 @@ void hle_d3d8_push_arrays_off(void);
 
 
 static int g_pushed_active;              /* below, with the pushed programs */
+static int g_pushed_stale;               /* to be read again before a draw */
 
 static void shadow_select_vertex_shader(uint32_t handle, uint32_t address)
 {
@@ -1480,6 +1481,24 @@ static void shadow_select_vertex_shader(uint32_t handle, uint32_t address)
 static int g_pushed_entry = -1;
 static DWORD g_pushed_uncached;          /* the current one, when the cache is full */
 static unsigned long g_pushed_starts, g_pushed_failed;
+static int g_pushed_started;             /* a program has been read since the start */
+
+const DWORD *hle_d3d8_pb_program(int *count);       /* hle_d3d8_vertex.c */
+static void pushed_program_read(const DWORD *microcode, int count);
+
+/* The walk has passed a START the title wrote, or a write to the program
+ * memory. Neither says what will run: that is read at the draw. */
+void hle_d3d8_pb_program_started(void)
+{
+    g_pushed_active = 1;
+    g_pushed_stale = 1;
+    g_pushed_started = 0;
+}
+
+void hle_d3d8_pb_program_written(void)
+{
+    g_pushed_stale = 1;
+}
 
 /* Around one of the walk's draws: the program the title started, if it has
  * started one since the API last selected a shader. The selection is put
@@ -1490,7 +1509,14 @@ typedef struct {
 
 static void pushed_program_begin(PushedProgramSave *s)
 {
-    s->used = g_shadow && g_pushed_active && g_pushed_entry >= 0;
+    if (g_shadow && g_pushed_active && g_pushed_stale) {
+        int count;
+        const DWORD *microcode = hle_d3d8_pb_program(&count);
+
+        g_pushed_stale = 0;
+        pushed_program_read(microcode, count);
+    }
+    s->used = g_shadow && g_pushed_active && g_pushed_started && g_pushed_entry >= 0;
     if (!s->used)
         return;
     s->is_program = g_shadow_vs_is_program;
@@ -1515,7 +1541,7 @@ static void pushed_program_end(const PushedProgramSave *s)
         host_SetVertexShader(g_shadow, g_shadow_vs);
 }
 
-void hle_d3d8_pb_program_started(const DWORD *microcode, int count)
+static void pushed_program_read(const DWORD *microcode, int count)
 {
     struct shadow_program *p;
     uint32_t hash;
@@ -1561,7 +1587,7 @@ void hle_d3d8_pb_program_started(const DWORD *microcode, int count)
     p->host = host;
     p->kind = SHADER_HOST_PROGRAM;
     p->from_slot = 1;                    /* the host program is not this entry's */
-    g_pushed_active = 1;
+    g_pushed_started = 1;
     if (g_pushed_starts++ == 0)
         fprintf(stderr, "[HLE-D3D8] the title starts vertex programs it loads itself "
                 "(%d instructions first); drawn with those\n", count);
@@ -2003,7 +2029,19 @@ static int shadow_can_draw(uint32_t xpt, uint32_t stride)
             goto states;
         }
         if (g_shadow_vs_kind != SHADER_HOST_PROGRAM || g_shadow_vs_slot < 0) {
+            static uint32_t said_vs[16];
+            static int said;
+            int i;
+
             g_draws_unknown_vs++;
+            for (i = 0; i < said && said_vs[i] != g_shadow_vs; i++)
+                ;
+            if (i == said && said < 16) {       /* each shader once */
+                said_vs[said++] = g_shadow_vs;
+                fprintf(stderr, "[HLE-D3D8] skipped (unknown shader): 0x%08X, kind %d, slot "
+                        "%d, stride %u, primitive %d\n", (unsigned)g_shadow_vs,
+                        (int)g_shadow_vs_kind, g_shadow_vs_slot, (unsigned)stride, (int)xpt);
+            }
             return 0;
         }
         p = &g_programs[g_shadow_vs_slot];

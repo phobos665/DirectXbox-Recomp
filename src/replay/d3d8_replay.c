@@ -315,6 +315,14 @@ static int draw_gate(const char *kind, uint32_t prim, uint32_t count, uint32_t s
                 (unsigned long)rs[D3DRS_COLORWRITEENABLE], (unsigned long)rs[D3DRS_STENCILENABLE],
                 (unsigned long)rs[D3DRS_FILLMODE], (unsigned long)rs[D3DRS_SHADEMODE],
                 (unsigned long)rs[D3DRS_TEXTUREFACTOR]);
+        if (rs[D3DRS_STENCILENABLE])
+            fprintf(stderr, "[draw %4ld] stencil func %lu ref %lu mask 0x%lX writemask 0x%lX "
+                    "fail %lu zfail %lu pass %lu\n", n,
+                    (unsigned long)rs[D3DRS_STENCILFUNC], (unsigned long)rs[D3DRS_STENCILREF],
+                    (unsigned long)rs[D3DRS_STENCILMASK],
+                    (unsigned long)rs[D3DRS_STENCILWRITEMASK],
+                    (unsigned long)rs[D3DRS_STENCILFAIL], (unsigned long)rs[D3DRS_STENCILZFAIL],
+                    (unsigned long)rs[D3DRS_STENCILPASS]);
         /* The fixed-function stage ops, up to the first disabled stage --
          * what a draw with no pixel shader does with its textures. BLiNX's
          * title movie came out white because stage 1 was still active over
@@ -1436,6 +1444,12 @@ static void replay_chunk(Replay *r, const D3D8CapChunk *c)
             break;
         }
         memcpy(&m, p->m, sizeof m);
+        if (g_list_draws) {
+            const float *f = (const float *)&m;
+            fprintf(stderr, "[transform] %u: %g %g %g %g | %g %g %g %g | %g %g %g %g | "
+                    "%g %g %g %g\n", p->state, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7],
+                    f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15]);
+        }
         r->dev->lpVtbl->SetTransform(r->dev, (D3DTRANSFORMSTATETYPE)p->state, &m);
         break;
     }
