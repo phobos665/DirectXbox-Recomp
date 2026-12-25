@@ -41,7 +41,14 @@ the identity), and skinned programs with their bones indexed from c11. The progr
 agree on where the projection is, which is why the title uses the two automatic modes:
 `recomp_title_widescreen(HOR_PLUS REGISTER AUTO)` and `xbox_D3D8SetInterpAuto`.
 
-"Now Loading" is a 3D model exactly 4:3 wide, so it has black sides in widescreen.
+**Widescreen, piece by piece** (all in the title's `recomp_manual.c`). The stages, cutscenes
+and the title screen are 16:9. The menus are 2D art with 3D models placed over it for a 4:3
+screen, and widened the two come apart, so they are shown at 4:3 between bars: whenever the
+object table (`0x0022FCE0`, entries from `+0x98`) holds 0x1167 (pause menu), 0x128A (VS
+setup) or 0x12AD (character select), or has no 0x00EB (no stage: logos and loading). Two
+things in 16:9 frames had to follow the wider lens: the constant the game adds to its
+projection to bring a speech bubble in front of the letterbox bars (`sub_001540D0`), and the
+black bars of the title's opening, which stop just outside a 4:3 screen (`sub_0005C990`).
 
 ### What the toolkit had wrong
 

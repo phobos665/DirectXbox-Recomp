@@ -120,10 +120,10 @@ static uint32_t *jsrf_mem(uint32_t va)
  * 0x0002000A). Reason for the override: to check a level without playing up to
  * it. RECOMP_JSRF_MISSION=0210 puts that mission in place of the one a new game
  * starts on (0101); without the switch this only logs each mission once. */
+static uint32_t g_jsrf_mission;                   /* chapter << 16 | number */
 extern void sub_0004ABA0_gen(void);
 void sub_0004ABA0(void)
 {
-    static uint32_t last;
     static int used;
     uint32_t *mission = jsrf_mem(g_ecx + 0x58);
 
@@ -136,10 +136,10 @@ void sub_0004ABA0(void)
             *mission = (uint32_t)(n / 100) << 16 | (uint32_t)(n % 100);
         }
     }
-    if (*mission != last) {
-        last = *mission;
-        fprintf(stderr, "[JSRF] mission %02u%02u\n", (unsigned)(last >> 16),
-                (unsigned)(last & 0xFFFF));
+    if (*mission != g_jsrf_mission) {
+        g_jsrf_mission = *mission;
+        fprintf(stderr, "[JSRF] mission %02u%02u\n", (unsigned)(g_jsrf_mission >> 16),
+                (unsigned)(g_jsrf_mission & 0xFFFF));
     }
     sub_0004ABA0_gen();
 }
@@ -208,6 +208,7 @@ static float jsrf_wider(void)
  * it where it should divide, so that is put right after. The angle is stored
  * at camera+0x48, which the game reads back to set the same lens again. */
 extern void sub_00153FE0_gen(void);
+static int g_jsrf_menu;                          /* the frame being drawn is one */
 void sub_00153FE0(void)
 {
     uint32_t camera = *jsrf_mem(g_esp + 4), angle = *jsrf_mem(g_esp + 8);
@@ -223,7 +224,8 @@ void sub_00153FE0(void)
         xbox_D3D8SetInterpAuto(107, 84, 50.0f);
     }
 
-    if (wider == 1.0f) {
+    if (wider == 1.0f || g_jsrf_menu) {
+        jsrf_set_memf(camera + 0x60, 1.0f);
         sub_00153FE0_gen();
         return;
     }
@@ -238,6 +240,94 @@ void sub_00153FE0(void)
         *jsrf_mem(camera + 0x48) = angle;
     }
 }
+
+/* sub_001540D0(camera, bias): moves what is drawn next nearer (bias under 0) or
+ * further by a constant added to the projection, which is how a speech bubble
+ * comes out in front of the letterbox bars. Reason for the override: the game's
+ * projection is divided through by the lens, so a wider one makes the rest of
+ * it larger and the constant has to grow with it. Left alone, the bubble went
+ * behind the bar and lost its text. */
+extern void sub_001540D0_gen(void);
+void sub_001540D0(void)
+{
+    uint32_t bias = g_esp + 8;
+
+    if (!g_jsrf_menu)
+        jsrf_set_memf(bias, jsrf_memf(bias) * jsrf_wider());
+    sub_001540D0_gen();
+}
+
+/* sub_0005C990(model, node): draws one piece of a model under the matrix on top
+ * of the game's stack (0x00264C04). Reason for the override: the title screen
+ * (mission 0090) opens with ten black bars sweeping over the picture, which then
+ * stop just outside a 4:3 screen, where a wider one still shows them. Placed
+ * that much further from the middle, they sweep the whole width and stop out of
+ * sight. A bar is the piece 59 high, more than the screen, and centred on its
+ * node: node+0x54 is its centre and node+0x60 its radius. The vertices are in
+ * the model's space, so where a bar is comes from both the node's own place in
+ * the model (node+0x14) and the matrix it is drawn under. */
+extern void sub_0005C990_gen(void);
+void sub_0005C990(void)
+{
+    uint32_t node = *jsrf_mem(g_esp + 8), matrix = *jsrf_mem(*jsrf_mem(0x00264C04u));
+    float radius, x, at;
+
+    if (g_jsrf_mission != 90 || jsrf_wider() == 1.0f) {
+        sub_0005C990_gen();
+        return;
+    }
+    radius = jsrf_memf(node + 0x60);
+    x = jsrf_memf(matrix + 0x30);
+    if (radius > 29.4f && radius < 29.7f && fabsf(jsrf_memf(node + 0x54)) < 0.01f)
+    {
+        at = x + jsrf_memf(node + 0x14) * jsrf_memf(matrix)
+               + jsrf_memf(node + 0x18) * jsrf_memf(matrix + 0x10)
+               + jsrf_memf(node + 0x1C) * jsrf_memf(matrix + 0x20);
+        jsrf_set_memf(matrix + 0x30, x + at * (jsrf_wider() - 1.0f));
+    }
+    sub_0005C990_gen();
+    jsrf_set_memf(matrix + 0x30, x);
+}
+
+/* Whether the game's object table (0x0022FCE0) holds object `id`. */
+static int jsrf_object(uint32_t id)
+{
+    uint32_t table = *jsrf_mem(0x0022FCE0u);
+    return table && *jsrf_mem(table + 0x98u + id * 4u) != 0;
+}
+
+/* sub_0014D090, sub_0014D0D0 and sub_0014D110 show the finished frame. Reason
+ * for the overrides: this is the place between frames to say how the next one
+ * is shown. The menus are 2D art with models placed over it for a 4:3 screen,
+ * and widened the two come apart, so they are shown at 4:3 between bars with
+ * the lens the game chose:
+ *
+ *   0x1167  the pause menu: map, save, characters, notebook
+ *   0x128A  the VS mode setup
+ *   0x12AD  the models of the character select
+ *   0x00EB  the stage: without one it is a logo, a loading or a loading screen
+ *
+ * xboxrecomp src/d3d/d3d8_xbox.h: xbox_D3D8SetWideFrames. */
+extern void xbox_D3D8SetWideFrames(int wide);
+static void jsrf_between_frames(void)
+{
+    int menu;
+
+    if (jsrf_wider() == 1.0f)
+        return;
+    menu = jsrf_object(0x1167) || jsrf_object(0x128A) || jsrf_object(0x12AD) ||
+           !jsrf_object(0x00EB);
+    if (menu != g_jsrf_menu) {
+        g_jsrf_menu = menu;
+        xbox_D3D8SetWideFrames(!menu);
+    }
+}
+extern void sub_0014D090_gen(void);
+extern void sub_0014D0D0_gen(void);
+extern void sub_0014D110_gen(void);
+void sub_0014D090(void) { sub_0014D090_gen(); jsrf_between_frames(); }
+void sub_0014D0D0(void) { sub_0014D0D0_gen(); jsrf_between_frames(); }
+void sub_0014D110(void) { sub_0014D110_gen(); jsrf_between_frames(); }
 
 /* sub_00151330 and sub_00151840 draw one quad over the whole screen, which
  * darkens what the stencil says is in shadow. Reason for the overrides: the
