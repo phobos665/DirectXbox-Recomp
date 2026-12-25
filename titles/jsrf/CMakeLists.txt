@@ -171,3 +171,14 @@ endif()
 #     ENABLE_ICALL_TRACE=1
 #     VERBOSE_KERNEL_LOG=1
 # )
+
+# Jet Set Radio Future has no 16:9 mode: it reads the console's video settings
+# only to choose between 480i, 480p and 60 Hz. Widescreen opens its camera,
+# which src/recomp_manual.c does ("The widescreen camera"). Said here as well
+# as claimed in code so the launcher, which runs none of the game's code,
+# describes its one Widescreen switch correctly. REGISTER AUTO: its 154 vertex
+# programs keep their projection in many different registers, and one taken for
+# 2D was squeezed into the middle and cut off at the old 4:3 edges.
+if(COMMAND recomp_title_widescreen)
+    recomp_title_widescreen(HOR_PLUS REGISTER AUTO)
+endif()
