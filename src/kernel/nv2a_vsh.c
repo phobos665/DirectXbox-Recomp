@@ -717,20 +717,23 @@ static int vsh_plain_constant(const NV2AVshSrcOperand *src)
     return src->reg_index;
 }
 
-int nv2a_vsh_projection_register(const NV2AVshProgram *program)
+int nv2a_vsh_projection_register(const NV2AVshProgram *program, int *modelview)
 {
     /* The constant each component of each temporary was last dotted with.
      * oPos reads as R12, so it is one of them. */
     int from[NV2A_VS_MAX_TEMPS][4], pos[4] = { -1, -1, -1, -1 };
+    int before[NV2A_VS_MAX_TEMPS], pos_before = -1;     /* the same, one matrix back */
     int i, c, t;
 
     for (t = 0; t < NV2A_VS_MAX_TEMPS; t++)
         for (c = 0; c < 4; c++)
             from[t][c] = -1;
+    for (t = 0; t < NV2A_VS_MAX_TEMPS; t++)
+        before[t] = -1;
 
     for (i = 0; i < program->length && i < NV2A_VS_MAX_INSTRUCTIONS; i++) {
         const NV2AVshInstruction *in = &program->insns[i];
-        int val[2][4], unit;
+        int val[2][4], unit, back = -1;
 
         /* Both units read before either writes. */
         for (c = 0; c < 4; c++)
@@ -764,6 +767,19 @@ int nv2a_vsh_projection_register(const NV2AVshProgram *program)
             if (in->ilu_op == NV2A_VSH_ILU_MOV)
                 val[1][c] = FROM(&in->ilu_src, c);
         }
+        if (in->mac_op == NV2A_VSH_MAC_DP4 || in->mac_op == NV2A_VSH_MAC_DPH) {
+            const NV2AVshSrcOperand *v =
+                &in->mac_src[vsh_plain_constant(&in->mac_src[1]) >= 0 ? 0 : 1];
+            int x = FROM(v, 0);
+
+            if (x >= 0 && FROM(v, 1) == x + 1 && FROM(v, 2) == x + 2)
+                back = x;
+        } else if (in->mac_op == NV2A_VSH_MAC_MOV &&
+                   in->mac_src[0].reg_type == NV2A_VSH_REG_TEMP &&
+                   in->mac_src[0].reg_index >= 0 &&
+                   in->mac_src[0].reg_index < NV2A_VS_MAX_TEMPS) {
+            back = before[in->mac_src[0].reg_index];
+        }
 #undef FROM
         for (unit = 0; unit < 2; unit++) {
             const NV2AVshDstOperand *d = unit ? &in->ilu_dst : &in->mac_dst;
@@ -773,17 +789,27 @@ int nv2a_vsh_projection_register(const NV2AVshProgram *program)
                 continue;
             for (c = 0; c < 4; c++) {
                 if ((d->write_mask & (8 >> c)) && d->temp_reg >= 0 &&
-                    d->temp_reg < NV2A_VS_MAX_TEMPS)
+                    d->temp_reg < NV2A_VS_MAX_TEMPS) {
                     from[d->temp_reg][c] = val[unit][c];
+                    if (c == 0)
+                        before[d->temp_reg] = unit ? -1 : back;
+                }
                 if ((omask & (8 >> c)) && d->output_reg == NV2A_VSH_OUT_POS) {
                     from[NV2A_VS_MAX_TEMPS - 1][c] = val[unit][c];
                     /* Kept once known: the XDK ends a program by scaling
                      * and dividing oPos into screen coordinates. */
-                    if (val[unit][c] >= 0)
+                    if (val[unit][c] >= 0) {
                         pos[c] = val[unit][c];
+                        if (c == 0)
+                            pos_before = unit ? -1 : back;
+                    }
                 }
             }
         }
     }
-    return pos[0] >= 0 && pos[3] == pos[0] + 3 ? pos[0] : -1;
+    if (pos[0] < 0 || pos[3] != pos[0] + 3)
+        pos[0] = pos_before = -1;
+    if (modelview)
+        *modelview = pos_before;
+    return pos[0];
 }

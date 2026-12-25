@@ -1405,6 +1405,15 @@ void xbox_D3D8SetInterpRegisters(int projection, int affine_first, int affine_co
 void xbox_D3D8SetInterpWorldSpace(int view_projection, int affine_first,
                                   int affine_count, int affine_rows, float jump);
 
+/* The same for a title whose programs each keep their matrices somewhere else,
+   or whose fixed-function draws hold the camera in the world matrix: nothing is
+   named but the bones, `bones_count` registers from `bones_first` in 4-register
+   affine matrices, for the programs that index them. Each program's projection
+   and model-view are read off the program, and a fixed-function draw is blended
+   by its own transforms. Matrices are model-to-camera. `jump` as above, taken
+   for whichever moved less, the object or the camera seen from it. */
+void xbox_D3D8SetInterpAuto(int bones_first, int bones_count, float jump);
+
 /**
  * Present frame and pump window messages.
  * Called from recompiled game code (replaces RW driver Present path).

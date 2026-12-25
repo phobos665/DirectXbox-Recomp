@@ -100,6 +100,8 @@ typedef struct {
     int                 pos_offset;   /* or -1 for a straight copy (see g_emit_pos_scale) */
     uint64_t            const_read[3];/* constant registers read by index, a bit each */
     int                 const_indexed;/* reads through a0: any register, as far as known */
+    int                 own_proj;     /* nv2a_vsh_projection_register's answer */
+    int                 own_modelview;
 } VshCacheEntry;
 
 static VshCacheEntry g_vsh_cache[NV2A_VS_CACHE_SIZE];
@@ -180,6 +182,15 @@ int d3d8_vsh_bound_projection_is_ortho(void)
  * program never reads may hold anything, and is not the draw's. */
 static uint64_t g_emit_const_read[3], g_bound_const_read[3];
 static int      g_emit_const_indexed, g_bound_const_indexed;
+
+static int g_bound_own_proj = -1, g_bound_own_modelview = -1;
+
+void d3d8_vsh_bound_matrices(int *projection, int *modelview, int *indexed)
+{
+    *projection = g_bound_own_proj;
+    *modelview = g_bound_own_modelview;
+    *indexed = g_bound_const_indexed;
+}
 
 uint32_t d3d8_vsh_bound_reads(int first, int count, int rows)
 {
@@ -1247,7 +1258,7 @@ static VshCacheEntry *compile_shader(const DWORD *microcode, int num_insns,
     g_emit_const_indexed = 0;
     hlsl_len = d3d8_vsh_generate_hlsl(&program, hlsl_buf, HLSL_BUF);
     if (recomp_widescreen_title_auto_register())
-        g_emit_proj_reg = nv2a_vsh_projection_register(&program);
+        g_emit_proj_reg = nv2a_vsh_projection_register(&program, NULL);
     if (hlsl_len <= 0 || hlsl_len >= HLSL_BUF - 1) {
         fprintf(stderr, "D3D8 VSH: HLSL generation failed (%d bytes)\n", hlsl_len);
         free(hlsl_buf);
@@ -1303,6 +1314,7 @@ static VshCacheEntry *compile_shader(const DWORD *microcode, int num_insns,
     entry->pos_offset  = g_emit_pos_offset;
     memcpy(entry->const_read, g_emit_const_read, sizeof entry->const_read);
     entry->const_indexed = g_emit_const_indexed;
+    entry->own_proj = nv2a_vsh_projection_register(&program, &entry->own_modelview);
     entry->layout_count = 0;
 
     fprintf(stderr, "D3D8 VSH: Compiled shader (hash 0x%08X, %d insns, inputs 0x%04X)\n",
@@ -1792,6 +1804,7 @@ static int g_interp_title_said;
 static int g_interp_title_proj = -1, g_interp_title_first = -1, g_interp_title_count;
 static int g_interp_title_rows = 4, g_interp_title_world;
 static float g_interp_title_jump;
+static int g_interp_title_auto;
 
 void xbox_D3D8SetInterpRegisters(int projection, int affine_first, int affine_count)
 {
@@ -1800,6 +1813,7 @@ void xbox_D3D8SetInterpRegisters(int projection, int affine_first, int affine_co
     g_interp_title_count = affine_count;
     g_interp_title_rows = 4;
     g_interp_title_world = 0;
+    g_interp_title_auto = 0;
     g_interp_title_jump = 0.0f;
     g_interp_title_said = 1;
 }
@@ -1811,6 +1825,19 @@ void xbox_D3D8SetInterpWorldSpace(int view_projection, int affine_first,
     g_interp_title_rows = affine_rows == 3 ? 3 : 4;
     g_interp_title_world = 1;
     g_interp_title_jump = jump;
+}
+
+void xbox_D3D8SetInterpAuto(int bones_first, int bones_count, float jump)
+{
+    xbox_D3D8SetInterpRegisters(-1, bones_first, bones_count);
+    g_interp_title_auto = 1;
+    g_interp_title_jump = jump;
+}
+
+int d3d8_vsh_interp_auto(float *jump)
+{
+    *jump = g_interp_title_jump;
+    return g_interp_title_auto;
 }
 
 int d3d8_vsh_interp_world_space(int *affine_rows, float *jump)
@@ -2081,6 +2108,8 @@ BOOL d3d8_vsh_prepare_draw(DWORD handle)
     g_bound_proj_reg = entry->proj_reg;
     memcpy(g_bound_const_read, entry->const_read, sizeof g_bound_const_read);
     g_bound_const_indexed = entry->const_indexed;
+    g_bound_own_proj = entry->own_proj;
+    g_bound_own_modelview = entry->own_modelview;
     g_bound_pos_input = entry->pos_input;
     g_bound_pos_scale = entry->pos_scale;
     g_bound_pos_offset = entry->pos_offset;

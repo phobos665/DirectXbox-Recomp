@@ -377,7 +377,7 @@ static void test_projection_register(void)
     in->ilu_dst.temp_reg = -1;
     in->ilu_dst.output_reg = NV2A_VSH_OUT_NONE;
     g_prog.length = 5;
-    CHECK(nv2a_vsh_projection_register(&g_prog) == 103, "projection read off the program");
+    CHECK(nv2a_vsh_projection_register(&g_prog, NULL) == 103, "projection read off the program");
 
     /* The same through a temporary: dp4 R3.x..w, then mov oPos, R3 */
     for (c = 0; c < 4; c++) {
@@ -393,14 +393,40 @@ static void test_projection_register(void)
     in->mac_src[0].reg_index = 3;
     in->mac_src[0].swizzle = whole;
     in->mac_dst.output_mask = 0xF;
-    CHECK(nv2a_vsh_projection_register(&g_prog) == 103, "projection followed through a temporary");
+    CHECK(nv2a_vsh_projection_register(&g_prog, NULL) == 103, "projection followed through a temporary");
+
+    /* A model-view before it: dp4 R3, v0, c[11..14], then dp4 oPos, R3, c[103..106] */
+    {
+        int mv = 0;
+
+        for (c = 0; c < 4; c++) {
+            in = &g_prog.insns[c];
+            in->mac_src[0].reg_type = NV2A_VSH_REG_INPUT;
+            in->mac_src[1].reg_index = 11 + c;
+            g_prog.insns[4 + c] = *in;
+            in = &g_prog.insns[4 + c];
+            in->mac_src[0].reg_type = NV2A_VSH_REG_TEMP;
+            in->mac_src[0].reg_index = 3;
+            in->mac_src[1].reg_index = 103 + c;
+            in->mac_dst.temp_reg = -1;
+            in->mac_dst.write_mask = 0;
+            in->mac_dst.output_reg = NV2A_VSH_OUT_POS;
+            in->mac_dst.output_mask = (uint8_t)(8 >> c);
+        }
+        g_prog.length = 8;
+        CHECK(nv2a_vsh_projection_register(&g_prog, &mv) == 103 && mv == 11,
+              "the model-view before the projection");
+        g_prog.length = 5;
+        in = &g_prog.insns[4];
+        in->mac_op = NV2A_VSH_MAC_MOV;
+    }
 
     /* An indexed matrix is a bone's; a bare mov oPos, v0 is 2D */
     for (c = 0; c < 4; c++)
         g_prog.insns[c].mac_src[1].rel_addr = 1;
-    CHECK(nv2a_vsh_projection_register(&g_prog) == -1, "an indexed matrix is no projection");
+    CHECK(nv2a_vsh_projection_register(&g_prog, NULL) == -1, "an indexed matrix is no projection");
     in->mac_src[0].reg_type = NV2A_VSH_REG_INPUT;
-    CHECK(nv2a_vsh_projection_register(&g_prog) == -1, "a program that copies its position is 2D");
+    CHECK(nv2a_vsh_projection_register(&g_prog, NULL) == -1, "a program that copies its position is 2D");
 }
 
 int main(void)
