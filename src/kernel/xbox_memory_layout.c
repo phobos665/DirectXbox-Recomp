@@ -3025,6 +3025,8 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
             }
         }
 
+        xbox_KernelClocksTick();
+
         if (g_mcpx_regs && !g_apu_mmio_trapped) {
             for (size_t i = 0; i < sizeof(MCPX_COUNTERS) / sizeof(MCPX_COUNTERS[0]); i++) {
                 volatile uint32_t *c =
@@ -3140,7 +3142,7 @@ uint32_t xbox_ReserveGuestThreadId(void)
 
 uint32_t xbox_CurrentThreadObject(void)
 {
-    uintptr_t fs = (uintptr_t)g_fs_base + g_memory_offset;
+    uintptr_t fs = (uintptr_t)g_fs_base + g_xbox_mem_offset;
     return *(const uint32_t *)(fs + 0x28);
 }
 
@@ -4949,7 +4951,7 @@ uint32_t xbox_AllocThreadTib(void)
 uint32_t xbox_CurrentGuestThreadId(void)
 {
     uint32_t obj = xbox_CurrentThreadObject();
-    return obj ? *(const uint32_t *)((uintptr_t)obj + XBOX_THREAD_ID_OFF + g_memory_offset) : 0;
+    return obj ? *(const uint32_t *)((uintptr_t)obj + XBOX_THREAD_ID_OFF + g_xbox_mem_offset) : 0;
 }
 
 uint32_t xbox_AllocThreadTibWithId(uint32_t thread_id)

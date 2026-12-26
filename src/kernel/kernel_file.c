@@ -1453,10 +1453,15 @@ NTSTATUS __stdcall xbox_NtReadFile(
         return STATUS_INVALID_HANDLE;
     }
 
-    if (ByteOffset && ByteOffset->QuadPart >= 0)
-        lseek(fd, (off_t)ByteOffset->QuadPart, SEEK_SET);
-
-    ssize_t n = read(fd, Buffer, Length);
+    ssize_t n;
+    if (ByteOffset && ByteOffset->QuadPart >= 0) {
+        /* One call, as ReadFile does it. After a seek, another thread that
+         * reads through the same handle could move the position first. */
+        n = pread(fd, Buffer, Length, (off_t)ByteOffset->QuadPart);
+        if (n >= 0) lseek(fd, (off_t)ByteOffset->QuadPart + n, SEEK_SET);
+    } else {
+        n = read(fd, Buffer, Length);
+    }
     if (n < 0) {
         XBOX_TRACE(XBOX_LOG_FILE, "NtReadFile(handle=%p) errno=%d", FileHandle, errno);
         IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
@@ -1489,10 +1494,14 @@ NTSTATUS __stdcall xbox_NtWriteFile(
         return STATUS_INVALID_HANDLE;
     }
 
-    if (ByteOffset && ByteOffset->QuadPart >= 0)
-        lseek(fd, (off_t)ByteOffset->QuadPart, SEEK_SET);
-
-    ssize_t n = write(fd, Buffer, Length);
+    ssize_t n;
+    if (ByteOffset && ByteOffset->QuadPart >= 0) {
+        /* One call, as in xbox_NtReadFile. */
+        n = pwrite(fd, Buffer, Length, (off_t)ByteOffset->QuadPart);
+        if (n >= 0) lseek(fd, (off_t)ByteOffset->QuadPart + n, SEEK_SET);
+    } else {
+        n = write(fd, Buffer, Length);
+    }
     if (n < 0) {
         XBOX_TRACE(XBOX_LOG_FILE, "NtWriteFile(handle=%p) errno=%d", FileHandle, errno);
         IoStatusBlock->Status = STATUS_UNSUCCESSFUL;

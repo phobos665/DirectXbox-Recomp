@@ -23,7 +23,7 @@ Each entry shows: **ordinal**, function prototype, description, and suggested Wi
 |-----|----------|-------------|
 | 184 | `NTSTATUS NtAllocateVirtualMemory(PVOID* BaseAddress, ULONG_PTR ZeroBits, PSIZE_T RegionSize, ULONG AllocationType, ULONG Protect)` | Allocate or reserve virtual memory pages. |
 | 199 | `NTSTATUS NtFreeVirtualMemory(PVOID* BaseAddress, PSIZE_T RegionSize, ULONG FreeType)` | Free virtual memory. |
-| 217 | `NTSTATUS NtQueryVirtualMemory(PVOID BaseAddress, PVOID MemoryInformation, ULONG Length, PULONG ReturnLength)` | Query virtual memory region info. |
+| 217 | `NTSTATUS NtQueryVirtualMemory(PVOID BaseAddress, PMEMORY_BASIC_INFORMATION MemoryInformation)` | Query virtual memory region info. |
 
 **Win32 replacement**: Direct mapping to `VirtualAlloc`, `VirtualFree`, `VirtualQuery`. The API is nearly identical.
 
@@ -61,7 +61,7 @@ Each entry shows: **ordinal**, function prototype, description, and suggested Wi
 | 211 | `NTSTATUS NtQueryInformationFile(HANDLE FileHandle, PIO_STATUS_BLOCK IoStatusBlock, PVOID FileInformation, ULONG Length, FILE_INFORMATION_CLASS FileInformationClass)` | Query file metadata (size, timestamps, attributes). |
 | 226 | `NTSTATUS NtSetInformationFile(HANDLE FileHandle, PIO_STATUS_BLOCK IoStatusBlock, PVOID FileInformation, ULONG Length, FILE_INFORMATION_CLASS FileInformationClass)` | Set file metadata (position, size, disposition). |
 | 210 | `NTSTATUS NtQueryFullAttributesFile(POBJECT_ATTRIBUTES ObjectAttributes, PFILE_NETWORK_OPEN_INFORMATION FileInformation)` | Query file attributes without opening. |
-| 207 | `NTSTATUS NtQueryDirectoryFile(HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext, PIO_STATUS_BLOCK IoStatusBlock, PVOID FileInformation, ULONG Length, PANSI_STRING FileName, BOOLEAN RestartScan)` | Enumerate directory contents. |
+| 207 | `NTSTATUS NtQueryDirectoryFile(HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext, PIO_STATUS_BLOCK IoStatusBlock, PVOID FileInformation, ULONG Length, FILE_INFORMATION_CLASS FileInformationClass, PANSI_STRING FileName, BOOLEAN RestartScan)` | Enumerate directory contents. |
 | 218 | `NTSTATUS NtQueryVolumeInformationFile(HANDLE FileHandle, PIO_STATUS_BLOCK IoStatusBlock, PVOID FsInformation, ULONG Length, FS_INFORMATION_CLASS FsInformationClass)` | Query volume/filesystem info (free space, etc.). |
 | 198 | `NTSTATUS NtFlushBuffersFile(HANDLE FileHandle, PIO_STATUS_BLOCK IoStatusBlock)` | Flush file buffers to disk. |
 | 200 | `NTSTATUS NtFsControlFile(...)` | File system control operations. |
@@ -115,7 +115,7 @@ Then use `CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle`, etc. Key differe
 | 193 | `NTSTATUS NtCreateSemaphore(PHANDLE SemaphoreHandle, POBJECT_ATTRIBUTES ObjectAttributes, LONG InitialCount, LONG MaximumCount)` | Create a semaphore. |
 | 222 | `NTSTATUS NtReleaseSemaphore(HANDLE SemaphoreHandle, LONG ReleaseCount, PLONG PreviousCount)` | Release a semaphore. |
 | 233 | `NTSTATUS NtWaitForSingleObject(HANDLE Handle, BOOLEAN Alertable, PLARGE_INTEGER Timeout)` | Wait on a single sync object. |
-| 235 | `NTSTATUS NtWaitForMultipleObjectsEx(ULONG Count, HANDLE Handles[], ULONG WaitType, BOOLEAN Alertable, PLARGE_INTEGER Timeout)` | Wait on multiple sync objects. |
+| 235 | `NTSTATUS NtWaitForMultipleObjectsEx(ULONG Count, HANDLE Handles[], ULONG WaitType, KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, PLARGE_INTEGER Timeout)` | Wait on multiple sync objects. |
 
 **Win32 replacement**: `CreateEvent`, `SetEvent`, `CreateSemaphore`, `ReleaseSemaphore`, `WaitForSingleObject`, `WaitForMultipleObjects`. Nearly 1:1 mapping.
 
@@ -159,7 +159,7 @@ Then use `CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle`, etc. Key differe
 |-----|----------|-------------|
 | 48 | `VOID HalRequestSoftwareInterrupt(KIRQL RequestIrql)` | Request a software interrupt. |
 | 38 | `VOID HalClearSoftwareInterrupt(KIRQL RequestIrql)` | Clear a software interrupt. |
-| 39 | `VOID HalDisableSystemInterrupt(ULONG BusInterruptLevel, KIRQL Irql)` | Disable a hardware interrupt. |
+| 39 | `VOID HalDisableSystemInterrupt(ULONG BusInterruptLevel)` | Disable a hardware interrupt. |
 | 44 | `ULONG HalGetInterruptVector(ULONG BusInterruptLevel, PKIRQL Irql)` | Get interrupt vector for a bus IRQ. |
 | 9 | `ULONG HalReadSMCTrayState(PULONG TrayState, PULONG ChangeCount)` | Read DVD tray state from SMC. |
 | 46 | `VOID HalReadWritePCISpace(ULONG BusNumber, ULONG SlotNumber, ULONG RegisterNumber, PVOID Buffer, ULONG Length, BOOLEAN Write)` | Read/write PCI configuration space. |
@@ -185,6 +185,12 @@ Then use `CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle`, etc. Key differe
 | Ord | Symbol | Description |
 |-----|--------|-------------|
 | 156 | `KeTickCount` | System tick count (increments every ~1ms). |
+| 120 | `KeInterruptTime` | Time since boot in 100 ns units, a `KSYSTEM_TIME` (low, high, high again). |
+| 154 | `KeSystemTime` | Time since 1601 in 100 ns units, a `KSYSTEM_TIME`. |
+| 157 | `KeTimeIncrement` | 100 ns units per clock tick. |
+| 88 | `KdDebuggerEnabled` | FALSE on retail. |
+| 102 | `MmGlobalData` | Pointers into the memory manager's tables. |
+| 162 | `KiBugCheckData` | The five values of the last bug check. |
 | 322 | `XboxHardwareInfo` | Hardware flags and revision info. |
 | 324 | `XboxKrnlVersion` | Kernel version (major.minor.build.qfe). |
 | 164 | `LaunchDataPage` | Pointer to launch data page (title ID, launch path). |
@@ -198,8 +204,12 @@ Then use `CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle`, etc. Key differe
 | 355 | `XePublicKeyData` | 284-byte RSA public key data. |
 | 64 | `IoCompletionObjectType` | I/O completion object type. |
 | 70 | `IoDeviceObjectType` | I/O device object type. |
+| 240 | `ObDirectoryObjectType` | Object directory type. |
+| 249 | `ObSymbolicLinkObjectType` | Symbolic link object type. |
+| 245 | `ObpObjectHandleTable` | The kernel's handle table. |
+| 321 | `XboxEEPROMKey` | 16-byte EEPROM key. |
 
-**Win32 replacement**: Allocate static structures with plausible values. `KeTickCount` should be updated from `GetTickCount()`. Hardware info flags = 0x20000000 (no HDD, has DVD). Kernel version = 1.0.5849.1 (or match your target XDK).
+**Win32 replacement**: Allocate static structures with plausible values. `KeTickCount`, `KeInterruptTime` and `KeSystemTime` must keep running: a title polls them. Hardware info flags = 0x20000000 (no HDD, has DVD). Kernel version = 1.0.5849.1 (or match your target XDK).
 
 ## Runtime Library (Rtl*)
 
