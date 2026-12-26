@@ -256,19 +256,33 @@ typedef enum { K_EVENT, K_SEM, K_MUTEX, K_THREAD, K_TIMER, K_HEAP,
 
 #define W32_MAX_APC 16
 
+/* What a thread sleeps on while it waits for several objects. */
+typedef struct w32_gate {
+    pthread_mutex_t lock;
+    pthread_cond_t  cond;
+    int             open;       /* an object changed since the last look */
+} w32_gate;
+
+/* A thread waiting on an object. An event releases the threads that wait at
+ * the moment it is set or pulsed, so it marks them: by the time such a thread
+ * runs, the event may be clear again. */
+typedef struct w32_waiter {
+    struct w32_waiter *next;
+    w32_gate          *gate;    /* NULL: it sleeps on the object's cond */
+    int                all;     /* needs other objects too: not released by one */
+    int                released;
+} w32_waiter;
+
 typedef struct w32_object {
     w32_kind        kind;
     LONG            refcount;
     pthread_mutex_t lock;
     pthread_cond_t  cond;
+    w32_waiter     *waiters;     /* longest waiting first */
 
     /* event */
     int             signaled;
     int             manual_reset;
-    /* PulseEvent: a waiter that began before pulse_gen moved is released,
-     * pulse_left of them (all for a manual-reset event, one otherwise). */
-    unsigned        pulse_gen;
-    int             pulse_left;
 
     /* semaphore */
     long            sem_count;
@@ -535,11 +549,114 @@ static int drain_apcs(void)
     return run;
 }
 
+/* The functions from here to event_clear need o->lock held. */
+
+/* o changed: wake the threads waiting on it, so that they look at it again. */
+static void obj_wake(w32_object *o)
+{
+    w32_waiter *w;
+    pthread_cond_broadcast(&o->cond);
+    for (w = o->waiters; w; w = w->next) {
+        if (!w->gate) continue;
+        pthread_mutex_lock(&w->gate->lock);
+        w->gate->open = 1;
+        pthread_cond_signal(&w->gate->cond);
+        pthread_mutex_unlock(&w->gate->lock);
+    }
+}
+
+/* Would a wait on o end now? w is the caller's place in o->waiters. */
+static int obj_ready(w32_object *o, const w32_waiter *w)
+{
+    switch (o->kind) {
+    case K_EVENT:  return o->signaled || w->released;
+    case K_THREAD: return o->exited;
+    case K_SEM:    return o->sem_count > 0;
+    case K_MUTEX:
+        return o->mtx_owner == 0 || o->mtx_owner == GetCurrentThreadId();
+    default:       return 1;
+    }
+}
+
+/* What a wait that ends changes in the object. */
+static void obj_take(w32_object *o, w32_waiter *w)
+{
+    switch (o->kind) {
+    case K_EVENT:
+        if (w->released) w->released = 0;
+        else if (!o->manual_reset) o->signaled = 0;
+        break;
+    case K_SEM:   o->sem_count--; break;
+    case K_MUTEX: o->mtx_owner = GetCurrentThreadId(); o->mtx_recursion++; break;
+    default: break;
+    }
+}
+
+/* Release the threads waiting on an event now: all of them if it is a
+ * manual-reset event, one if not. A wait for all is left out: whether a pulse
+ * ends one depends on its other objects, whose locks are not held here. */
+static void release_waiters(w32_object *o)
+{
+    w32_waiter *w;
+    for (w = o->waiters; w; w = w->next) {
+        if (w->released || w->all) continue;
+        w->released = 1;
+        if (!o->manual_reset) break;
+    }
+    obj_wake(o);
+}
+
+static void waiter_add(w32_object *o, w32_waiter *w, w32_gate *gate, int all)
+{
+    w32_waiter **p = &o->waiters;
+    while (*p) p = &(*p)->next;
+    w->next = NULL;
+    w->gate = gate;
+    w->all = all;
+    w->released = 0;
+    *p = w;
+}
+
+static void waiter_remove(w32_object *o, w32_waiter *w)
+{
+    w32_waiter **p = &o->waiters;
+    while (*p != w) p = &(*p)->next;
+    *p = w->next;
+    /* Released, but its wait ended on another object: the next one's turn. */
+    if (w->released && !o->manual_reset) release_waiters(o);
+}
+
+/* A set that no thread has picked up yet still releases one. */
+static void event_clear(w32_object *o)
+{
+    if (o->signaled && !o->manual_reset) release_waiters(o);
+    o->signaled = 0;
+}
+
 /*
- * Wait on a single object. The object lock must NOT be held.
- * Returns WAIT_OBJECT_0 / WAIT_TIMEOUT.
+ * Wait on a single object, to a CLOCK_REALTIME deadline (NULL for none). The
+ * object lock must NOT be held. Returns WAIT_OBJECT_0 / WAIT_TIMEOUT.
  */
-static DWORD wait_single_until(w32_object *o, const struct timespec *deadline);
+static DWORD wait_single_until(w32_object *o, const struct timespec *deadline)
+{
+    w32_waiter me;
+    DWORD result = WAIT_OBJECT_0;
+
+    /* The object outlives a CloseHandle by another thread until the wait ends. */
+    InterlockedIncrement(&o->refcount);
+    pthread_mutex_lock(&o->lock);
+    waiter_add(o, &me, NULL, 0);
+    while (!obj_ready(o, &me)) {
+        int rc = deadline ? pthread_cond_timedwait(&o->cond, &o->lock, deadline)
+                          : pthread_cond_wait(&o->cond, &o->lock);
+        if (rc == ETIMEDOUT && !obj_ready(o, &me)) { result = WAIT_TIMEOUT; break; }
+    }
+    if (result == WAIT_OBJECT_0) obj_take(o, &me);
+    waiter_remove(o, &me);
+    pthread_mutex_unlock(&o->lock);
+    obj_release(o);
+    return result;
+}
 
 static DWORD wait_single(w32_object *o, DWORD ms)
 {
@@ -548,57 +665,6 @@ static DWORD wait_single(w32_object *o, DWORD ms)
         return wait_single_until(o, NULL);
     deadline_from_ms(ms, &ts);
     return wait_single_until(o, &ts);
-}
-
-/* The same, to a CLOCK_REALTIME deadline (NULL for none). */
-static DWORD wait_single_until(w32_object *o, const struct timespec *deadline)
-{
-    struct timespec ts;
-    int timed = (deadline != NULL);
-    if (timed) ts = *deadline;
-
-    pthread_mutex_lock(&o->lock);
-    DWORD result = WAIT_OBJECT_0;
-    unsigned pulse_gen = o->pulse_gen;
-    int pulsed = 0;
-
-    for (;;) {
-        int ready = 0;
-        switch (o->kind) {
-        case K_EVENT:
-            ready = o->signaled;
-            if (!ready && o->pulse_gen != pulse_gen && o->pulse_left > 0)
-                ready = pulsed = 1;
-            break;
-        case K_THREAD: ready = o->exited;   break;
-        case K_SEM:    ready = (o->sem_count > 0); break;
-        case K_MUTEX:
-            ready = (o->mtx_owner == 0 || o->mtx_owner == GetCurrentThreadId());
-            break;
-        default:       ready = 1; break;
-        }
-        if (ready) break;
-
-        int rc = timed ? pthread_cond_timedwait(&o->cond, &o->lock, &ts)
-                       : pthread_cond_wait(&o->cond, &o->lock);
-        if (rc == ETIMEDOUT) { result = WAIT_TIMEOUT; break; }
-    }
-
-    if (result == WAIT_OBJECT_0) {
-        switch (o->kind) {
-        case K_EVENT:
-            if (pulsed)
-                o->pulse_left--;
-            else if (!o->manual_reset)
-                o->signaled = 0;
-            break;
-        case K_SEM:   o->sem_count--; break;
-        case K_MUTEX: o->mtx_owner = GetCurrentThreadId(); o->mtx_recursion++; break;
-        default: break;
-        }
-    }
-    pthread_mutex_unlock(&o->lock);
-    return result;
 }
 
 DWORD WaitForSingleObject(HANDLE h, DWORD ms)
@@ -610,7 +676,7 @@ DWORD WaitForSingleObject(HANDLE h, DWORD ms)
 
 /* WaitForSingleObject to the microsecond, for host_timer's event-or-time
  * wait (src/platform/host_timer.c). The millisecond API cannot express the
- * flip gate's sub-millisecond slots, and WaitForMultipleObjects polls. */
+ * flip gate's sub-millisecond slots. */
 DWORD w32_wait_single_us(HANDLE h, long long us)
 {
     struct timespec ts;
@@ -632,89 +698,135 @@ DWORD WaitForSingleObjectEx(HANDLE h, DWORD ms, BOOL alertable)
     return WaitForSingleObject(h, ms);
 }
 
-/* One poll of a multi-object wait: whether h can be taken now, or, for an
- * event, whether it was pulsed since the wait began (gen, its pulse_gen
- * then) -- a zero-timeout look never sees a pulse otherwise. */
-static int wait_poll(HANDLE h, unsigned gen)
-{
-    w32_object *o = (w32_object *)h;
-    int got = 0;
-
-    if (!h || h == PSEUDO_CURRENT_THREAD || h == PSEUDO_CURRENT_PROCESS ||
-        o->kind != K_EVENT)
-        return WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
-    pthread_mutex_lock(&o->lock);
-    if (o->signaled) {
-        if (!o->manual_reset)
-            o->signaled = 0;
-        got = 1;
-    } else if (o->pulse_gen != gen && o->pulse_left > 0) {
-        o->pulse_left--;
-        got = 1;
-    }
-    pthread_mutex_unlock(&o->lock);
-    return got;
-}
-
-static unsigned wait_pulse_gen(HANDLE h)
-{
-    w32_object *o = (w32_object *)h;
-    unsigned gen;
-
-    if (!h || h == PSEUDO_CURRENT_THREAD || h == PSEUDO_CURRENT_PROCESS ||
-        o->kind != K_EVENT)
-        return 0;
-    pthread_mutex_lock(&o->lock);
-    gen = o->pulse_gen;
-    pthread_mutex_unlock(&o->lock);
-    return gen;
-}
-
-/*
- * WaitForMultipleObjects: polling implementation. Adequate for the light
- * multi-object waits the Xbox kernel HLE issues; not a high-throughput path.
- */
 DWORD WaitForMultipleObjects(DWORD count, const HANDLE *handles, BOOL waitAll, DWORD ms)
 {
     return WaitForMultipleObjectsEx(count, handles, waitAll, ms, FALSE);
 }
 
+/* Take the first signalled object. Returns its index, or count if there is
+ * none. A NULL object (no handle, or a pseudo-handle) is always signalled. */
+static DWORD take_any(DWORD count, w32_object **o, w32_waiter *w)
+{
+    DWORD i;
+    for (i = 0; i < count; i++) {
+        int ready;
+        if (!o[i]) break;
+        pthread_mutex_lock(&o[i]->lock);
+        ready = obj_ready(o[i], &w[i]);
+        if (ready) obj_take(o[i], &w[i]);
+        pthread_mutex_unlock(&o[i]->lock);
+        if (ready) break;
+    }
+    return i;
+}
+
+/* Take all objects or none: an event or a semaphore count used up while
+ * another object is not signalled yet would be lost. Returns 0 or count. */
+static DWORD take_all(DWORD count, w32_object **o, w32_waiter *w)
+{
+    DWORD i, ready = 0;
+
+    for (i = 0; i < count; i++)
+        if (o[i]) pthread_mutex_lock(&o[i]->lock);
+    for (i = 0; i < count; i++)
+        ready += !o[i] || obj_ready(o[i], &w[i]);
+    for (i = 0; i < count; i++) {
+        if (!o[i]) continue;
+        if (ready == count) obj_take(o[i], &w[i]);
+        pthread_mutex_unlock(&o[i]->lock);
+    }
+    return ready == count ? 0 : count;
+}
+
+static int by_address(const void *x, const void *y)
+{
+    uintptr_t a = (uintptr_t)*(w32_object *const *)x;
+    uintptr_t b = (uintptr_t)*(w32_object *const *)y;
+    return (a > b) - (a < b);
+}
+
 DWORD WaitForMultipleObjectsEx(DWORD count, const HANDLE *handles, BOOL waitAll,
                                DWORD ms, BOOL alertable)
 {
+    w32_object *objs[MAXIMUM_WAIT_OBJECTS];
+    w32_waiter me[MAXIMUM_WAIT_OBJECTS];
+    w32_gate gate;
     struct timespec ts;
-    unsigned gen[64];
     int timed = (ms != INFINITE);
+    DWORD k, result;
+
+    if (count == 0 || count > MAXIMUM_WAIT_OBJECTS || !handles) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return WAIT_FAILED;
+    }
+    for (k = 0; k < count; k++)
+        objs[k] = (handles[k] == PSEUDO_CURRENT_THREAD ||
+                   handles[k] == PSEUDO_CURRENT_PROCESS) ? NULL
+                                                         : (w32_object *)handles[k];
+
     if (timed) deadline_from_ms(ms, &ts);
-    if (count > 64)
-        count = 64;                              /* MAXIMUM_WAIT_OBJECTS */
-    for (DWORD i = 0; i < count; i++)
-        gen[i] = wait_pulse_gen(handles[i]);
+    pthread_mutex_init(&gate.lock, NULL);
+    pthread_cond_init(&gate.cond, NULL);
+    gate.open = 0;
+    if (waitAll) {
+        /* take_all holds the locks of all of them: each once, and in the same
+         * order in every thread, so that two waits cannot block each other. */
+        qsort(objs, count, sizeof objs[0], by_address);
+        for (k = count - 1; k > 0; k--)
+            if (objs[k] == objs[k - 1]) objs[k] = NULL;
+    }
+    for (k = 0; k < count; k++) {
+        if (!objs[k]) continue;
+        InterlockedIncrement(&objs[k]->refcount);
+        pthread_mutex_lock(&objs[k]->lock);
+        waiter_add(objs[k], &me[k], &gate, waitAll != 0);
+        pthread_mutex_unlock(&objs[k]->lock);
+    }
 
     for (;;) {
-        if (alertable && drain_apcs() > 0)
-            return WAIT_IO_COMPLETION;
+        struct timespec until, now;
+        int bounded = timed, rc = 0;
 
-        if (waitAll) {
-            DWORD got = 0;
-            for (DWORD i = 0; i < count; i++)
-                if (wait_poll(handles[i], gen[i])) got++;
-            if (got == count) return WAIT_OBJECT_0;
-        } else {
-            for (DWORD i = 0; i < count; i++)
-                if (wait_poll(handles[i], gen[i]))
-                    return WAIT_OBJECT_0 + i;
-        }
+        if (alertable && drain_apcs() > 0) { result = WAIT_IO_COMPLETION; break; }
 
+        k = (waitAll ? take_all : take_any)(count, objs, me);
+        if (k < count) { result = WAIT_OBJECT_0 + k; break; }
+
+        clock_gettime(CLOCK_REALTIME, &now);
         if (timed) {
-            struct timespec now;
-            clock_gettime(CLOCK_REALTIME, &now);
+            until = ts;
             if (now.tv_sec > ts.tv_sec ||
-                (now.tv_sec == ts.tv_sec && now.tv_nsec >= ts.tv_nsec))
-                return WAIT_TIMEOUT;
+                (now.tv_sec == ts.tv_sec && now.tv_nsec >= ts.tv_nsec)) {
+                result = WAIT_TIMEOUT;
+                break;
+            }
         }
-        usleep(1000);
+        if (alertable) {
+            /* QueueUserAPC does not open the gate, so look for one every
+             * millisecond, as this wait always has. */
+            until = now;
+            until.tv_nsec += 1000000L;
+            if (until.tv_nsec >= 1000000000L) { until.tv_sec++; until.tv_nsec -= 1000000000L; }
+            bounded = 1;
+        }
+        pthread_mutex_lock(&gate.lock);
+        while (!gate.open && rc != ETIMEDOUT)
+            rc = bounded ? pthread_cond_timedwait(&gate.cond, &gate.lock, &until)
+                         : pthread_cond_wait(&gate.cond, &gate.lock);
+        gate.open = 0;
+        pthread_mutex_unlock(&gate.lock);
     }
+
+    for (k = 0; k < count; k++) {
+        if (!objs[k]) continue;
+        pthread_mutex_lock(&objs[k]->lock);
+        waiter_remove(objs[k], &me[k]);
+        pthread_mutex_unlock(&objs[k]->lock);
+        obj_release(objs[k]);
+    }
+    pthread_cond_destroy(&gate.cond);
+    pthread_mutex_destroy(&gate.lock);
+    return result;
 }
 
 /* ===================================================================== */
@@ -911,7 +1023,8 @@ BOOL SetEvent(HANDLE h)
     if (!o || o->kind != K_EVENT) return FALSE;
     pthread_mutex_lock(&o->lock);
     o->signaled = 1;
-    pthread_cond_broadcast(&o->cond);
+    if (o->manual_reset) release_waiters(o);
+    else obj_wake(o);
     pthread_mutex_unlock(&o->lock);
     return TRUE;
 }
@@ -921,7 +1034,7 @@ BOOL ResetEvent(HANDLE h)
     w32_object *o = (w32_object *)h;
     if (!o || o->kind != K_EVENT) return FALSE;
     pthread_mutex_lock(&o->lock);
-    o->signaled = 0;
+    event_clear(o);
     pthread_mutex_unlock(&o->lock);
     return TRUE;
 }
@@ -934,16 +1047,14 @@ BOOL ResetEvent(HANDLE h)
  * slept on: no pulse ever released anyone. Battlefield 2: Modern Combat
  * pulses an event from its vblank callback to step a movie thread, and its
  * front end waited forever on a fade that thread never stepped. A pulse now
- * moves pulse_gen, and a waiter that began before it is released. */
+ * marks the threads that wait on it (release_waiters). */
 BOOL PulseEvent(HANDLE h)
 {
     w32_object *o = (w32_object *)h;
     if (!o || o->kind != K_EVENT) return FALSE;
     pthread_mutex_lock(&o->lock);
-    o->signaled   = 0;
-    o->pulse_gen++;
-    o->pulse_left = o->manual_reset ? 0x7FFFFFFF : 1;
-    pthread_cond_broadcast(&o->cond);
+    event_clear(o);
+    release_waiters(o);
     pthread_mutex_unlock(&o->lock);
     return TRUE;
 }
@@ -971,10 +1082,14 @@ BOOL ReleaseSemaphore(HANDLE h, LONG releaseCount, PLONG previousCount)
     w32_object *o = (w32_object *)h;
     if (!o || o->kind != K_SEM) return FALSE;
     pthread_mutex_lock(&o->lock);
+    if (releaseCount <= 0 || (o->sem_max && releaseCount > o->sem_max - o->sem_count)) {
+        pthread_mutex_unlock(&o->lock);
+        SetLastError(releaseCount <= 0 ? ERROR_INVALID_PARAMETER : ERROR_TOO_MANY_POSTS);
+        return FALSE;
+    }
     if (previousCount) *previousCount = (LONG)o->sem_count;
     o->sem_count += releaseCount;
-    if (o->sem_max && o->sem_count > o->sem_max) o->sem_count = o->sem_max;
-    pthread_cond_broadcast(&o->cond);
+    obj_wake(o);
     pthread_mutex_unlock(&o->lock);
     return TRUE;
 }
@@ -1012,7 +1127,7 @@ BOOL ReleaseMutex(HANDLE h)
     if (--o->mtx_recursion <= 0) {
         o->mtx_owner = 0;
         o->mtx_recursion = 0;
-        pthread_cond_broadcast(&o->cond);
+        obj_wake(o);
     }
     pthread_mutex_unlock(&o->lock);
     return TRUE;
@@ -1072,7 +1187,7 @@ static void *thread_trampoline(void *arg)
     o->exit_code = rc;
     o->exited    = 1;
     o->signaled  = 1;
-    pthread_cond_broadcast(&o->cond);
+    obj_wake(o);
     pthread_mutex_unlock(&o->lock);
 
     obj_release(o);   /* drop the trampoline's reference */
@@ -1135,7 +1250,7 @@ VOID ExitThread(DWORD exitCode)
         o->exit_code = exitCode;
         o->exited    = 1;
         o->signaled  = 1;
-        pthread_cond_broadcast(&o->cond);
+        obj_wake(o);
         pthread_mutex_unlock(&o->lock);
         obj_release(o);
     }
@@ -1232,7 +1347,7 @@ BOOL TerminateThread(HANDLE h, DWORD exitCode)
     o->exit_code = exitCode;
     o->exited    = 1;
     o->signaled  = 1;
-    pthread_cond_broadcast(&o->cond);
+    obj_wake(o);
     pthread_mutex_unlock(&o->lock);
     return TRUE;
 }

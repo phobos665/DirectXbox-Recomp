@@ -224,6 +224,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     add_subdirectory(tests/kernel_arg_abi)       # argument sizes and registers of the exports
     add_subdirectory(tests/kernel_unwind)        # RtlUnwind on a worker's stack
     add_subdirectory(tests/kernel_data_exports)  # KeSystemTime and the other exports that are variables
+    add_subdirectory(tests/win32_waits)         # events and semaphores: as Windows answers
     add_subdirectory(tests/audio_dsp)           # portable: speaker fold-down, I3DL2 reverb
     add_subdirectory(tests/input_mouse)         # portable: mouse: bindings and mouse look
     if(NOT WIN32)
