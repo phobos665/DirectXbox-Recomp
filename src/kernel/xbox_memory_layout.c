@@ -3025,6 +3025,8 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
             }
         }
 
+        xbox_KernelClocksTick();
+
         if (g_mcpx_regs && !g_apu_mmio_trapped) {
             for (size_t i = 0; i < sizeof(MCPX_COUNTERS) / sizeof(MCPX_COUNTERS[0]); i++) {
                 volatile uint32_t *c =
