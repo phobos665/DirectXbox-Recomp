@@ -114,29 +114,54 @@ static void check_depth_bias(void)
     rs[D3DRS_FILLMODE] = D3DFILL_SOLID;
 }
 
-/* A stage's mip bias reaches its sampler, and a changed one gets another. */
+/* A stage's mip bias reaches its sampler, and a changed one gets another. One
+ * outside what D3D11 accepts is clamped, not left as the sampler before it. */
 static void check_mip_bias(void)
 {
-    static const float cases[] = { 0.0f, -1.5f, 0.75f, 0.0f };
+    static const struct { float bias, want; } cases[] = {
+        {0.0f, 0.0f}, {-1.5f, -1.5f}, {0.75f, 0.75f}, {0.0f, 0.0f},
+        {20.0f, D3D11_MIP_LOD_BIAS_MAX}, {-20.0f, D3D11_MIP_LOD_BIAS_MIN},
+    };
     unsigned i;
     tss_on = 1;
     tss[D3DTSS_MAGFILTER] = tss[D3DTSS_MINFILTER] = tss[D3DTSS_MIPFILTER] = D3DTEXF_LINEAR;
     for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         ID3D11SamplerState *state = NULL;
         D3D11_SAMPLER_DESC desc;
-        memcpy(&tss[D3DTSS_MIPMAPLODBIAS], &cases[i], 4);
+        memcpy(&tss[D3DTSS_MIPMAPLODBIAS], &cases[i].bias, 4);
         d3d8_states_apply_sampler(0);
         ID3D11DeviceContext_PSGetSamplers(context, 0, 1, &state);
         CHECK("sampler bound", state != NULL);
         if (!state) continue;
         ID3D11SamplerState_GetDesc(state, &desc);
-        if (desc.MipLODBias != cases[i]) {
+        if (desc.MipLODBias != cases[i].want) {
             printf("FAIL: mip bias case %u: %g\n", i, desc.MipLODBias);
             failures++;
         }
         ID3D11SamplerState_Release(state);
     }
     tss_on = 0;
+}
+
+/* A point list's offset never takes the viewport's depth range out of 0..1. */
+static void check_depth_range(void)
+{
+    static const struct { float offset, lo, hi, want_lo, want_hi; } cases[] = {
+        { 0.25f,  0.0f, 0.5f, 0.25f, 0.75f},
+        {-0.25f,  0.0f, 1.0f, 0.0f,  0.75f},
+        { 0.25f,  0.0f, 1.0f, 0.25f, 1.0f},
+        {-0.25f,  0.0f, 0.0f, 0.0f,  0.0f},
+        { 0.25f,  1.0f, 1.0f, 1.0f,  1.0f},
+    };
+    unsigned i;
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        float lo = cases[i].lo, hi = cases[i].hi;
+        d3d8_offset_depth_range(cases[i].offset, &lo, &hi);
+        if (lo != cases[i].want_lo || hi != cases[i].want_hi) {
+            printf("FAIL: depth range case %u: %g..%g\n", i, lo, hi);
+            failures++;
+        }
+    }
 }
 
 int main(void)
@@ -222,6 +247,7 @@ int main(void)
     check_blend_factors();
     check_depth_bias();
     check_mip_bias();
+    check_depth_range();
     d3d8_states_shutdown();
     ID3D11DeviceContext_ClearState(context);
     ID3D11DeviceContext_Release(context);

@@ -242,6 +242,8 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     # names its own file (RECOMP_DISPLAY_CONFIG) and touches no per-user one.
     add_test(NAME config_smoke COMMAND config_smoke)
     if(WIN32)
+        # Bound state objects on D3D11's software device: no window, no GPU.
+        add_test(NAME d3d8_states_smoke COMMAND d3d8_states_smoke)
         add_subdirectory(tests/kernel_virtual_memory) # whole pages; freeing lifts a protection
         add_subdirectory(tests/nv2a_vsh_hlsl)       # D3DCompile
         add_subdirectory(tests/nv2a_combiners_hlsl)
