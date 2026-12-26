@@ -1552,27 +1552,14 @@ typedef struct guest_rec {
     volatile LONG      parked;       /* in guest_park_if_asked's wait */
     volatile LONG      woken;        /* resumed, counted as waiting at wake_prio */
     volatile int32_t   wake_prio;
+    volatile LONG      started;      /* it has been let run at least once */
+    int                ready;        /* cs and cv exist: they outlive the thread */
     CRITICAL_SECTION   cs;
     CONDITION_VARIABLE cv;
 } guest_rec;
 #define GUEST_RECS 64
 static guest_rec             s_recs[GUEST_RECS];
 static RECOMP_TLS guest_rec *t_rec;
-
-static void guest_rec_register(void)
-{
-    DWORD me = GetCurrentThreadId();
-    int i;
-    if (t_rec)
-        return;
-    for (i = 0; i < GUEST_RECS; i++)
-        if (InterlockedCompareExchange((volatile LONG *)&s_recs[i].tid, (LONG)me, 0) == 0) {
-            InitializeCriticalSection(&s_recs[i].cs);
-            InitializeConditionVariable(&s_recs[i].cv);
-            t_rec = &s_recs[i];
-            return;
-        }
-}
 
 static guest_rec *guest_rec_find(DWORD tid)
 {
@@ -1581,6 +1568,82 @@ static guest_rec *guest_rec_find(DWORD tid)
         if (s_recs[i].tid == tid)
             return &s_recs[i];
     return NULL;
+}
+
+static guest_rec *guest_rec_new(DWORD tid)
+{
+    int i;
+    for (i = 0; tid && i < GUEST_RECS; i++)
+        if (InterlockedCompareExchange((volatile LONG *)&s_recs[i].tid, (LONG)tid, 0) == 0) {
+            if (!s_recs[i].ready) {
+                InitializeCriticalSection(&s_recs[i].cs);
+                InitializeConditionVariable(&s_recs[i].cv);
+                s_recs[i].ready = 1;
+            }
+            return &s_recs[i];
+        }
+    return NULL;
+}
+
+/* Under r->cs: nothing asked, nothing counted. */
+static void guest_rec_clear(guest_rec *r)
+{
+    if (r->req)
+        InterlockedDecrement((volatile LONG *)&g_guest_lock_waiters);
+    if (r->woken)
+        guest_wait_end(r->wake_prio);
+    r->suspend = r->req = r->parked = r->woken = r->started = 0;
+}
+
+/* The calling guest thread is about to end: its record is free for another.
+ * Without this the 65th thread a title created had none, and was suspended
+ * wherever it stood. */
+void xbox_GuestThreadExiting(void)
+{
+    guest_rec *r = t_rec;
+    if (!r)
+        return;
+    t_rec = NULL;
+    EnterCriticalSection(&r->cs);
+    guest_rec_clear(r);
+    r->tid = 0;
+    LeaveCriticalSection(&r->cs);
+}
+
+/* The calling thread's own record: the one its creator made
+ * (xbox_GuestThreadCreated), or a new one for the main thread. */
+static void guest_rec_register(void)
+{
+    if (t_rec)
+        return;
+    t_rec = guest_rec_find(GetCurrentThreadId());
+    if (!t_rec && (t_rec = guest_rec_new(GetCurrentThreadId())) != NULL)
+        t_rec->started = 1;
+}
+
+/* A guest thread has been created, and is still suspended by CreateThread.
+ *
+ * Its record has to exist before it can run. It used to be made by the thread
+ * itself, on its first lines, and a thread resumed and suspended again before
+ * it got there was not known yet: it was stopped with SuspendThread, wherever
+ * its start-up had got to. That can be inside the loader lock, and then the
+ * next LoadLibrary or CreateThread in the process waits for good. CRI's
+ * sound library does this to its spinner as it starts, and Marvel vs. Capcom 2
+ * stopped at its first sound, with the audio device just opened. */
+void xbox_GuestThreadCreated(HANDLE thread)
+{
+    DWORD tid = GetThreadId(thread);
+    guest_rec *r;
+    if (!xbox_GuestLockOn() || !g_guest_cs_ready)
+        return;
+    r = guest_rec_find(tid);        /* left by a thread that had this id */
+    if (r) {
+        EnterCriticalSection(&r->cs);
+        guest_rec_clear(r);
+        LeaveCriticalSection(&r->cs);
+    } else {
+        guest_rec_new(tid);
+    }
 }
 
 /* At a safe point, not holding the lock: park while suspended.
@@ -1633,6 +1696,15 @@ int xbox_GuestThreadSuspend(HANDLE thread, DWORD *prev)
     if (!r)
         return 0;                   /* not a running guest thread */
     EnterCriticalSection(&r->cs);
+    if (r->tid != GetThreadId(thread)) {    /* it ended meanwhile */
+        LeaveCriticalSection(&r->cs);
+        return 0;
+    }
+    if (!r->started) {              /* never run: it holds nothing */
+        *prev = SuspendThread(thread);
+        LeaveCriticalSection(&r->cs);
+        return 1;
+    }
     *prev = (DWORD)r->suspend++;
     if (r->woken) {
         /* Resumed and suspended again before it woke (BLiNX does this to
@@ -1661,6 +1733,17 @@ int xbox_GuestThreadResume(HANDLE thread, DWORD *prev)
     if (!r || r == t_rec)
         return 0;
     EnterCriticalSection(&r->cs);
+    if (r->tid != GetThreadId(thread)) {    /* it ended meanwhile */
+        LeaveCriticalSection(&r->cs);
+        return 0;
+    }
+    if (!r->started) {              /* CreateThread's suspension, and ours before it ran */
+        *prev = ResumeThread(thread);
+        if (*prev <= 1)
+            r->started = 1;
+        LeaveCriticalSection(&r->cs);
+        return 1;
+    }
     if (r->suspend == 0) {
         LeaveCriticalSection(&r->cs);
         return 0;                   /* not suspended by us: ResumeThread's */
