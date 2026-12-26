@@ -1176,7 +1176,9 @@ void xbox_GuestConcurrencyReport(void)
  * reorders those stores, and guest threads on two cores see each other's
  * writes out of order. One guest thread at a time in lifted code -- with the
  * lock's acquire and release as the barriers between them -- is the
- * uniprocessor the code was written for. RECOMP_GUEST_LOCK=0 turns it off. */
+ * uniprocessor the code was written for. A title whose threads need that on
+ * any host says so with recomp_title_threads(ONE_AT_A_TIME) in its
+ * CMakeLists. RECOMP_GUEST_LOCK=0 turns it off. */
 #if defined(__aarch64__) || defined(_M_ARM64)
 #define GUEST_LOCK_DEFAULT 1
 #else
@@ -1186,7 +1188,8 @@ void xbox_GuestConcurrencyReport(void)
 int xbox_GuestLockOn(void)
 {
     if (g_guest_lock_on < 0)
-        g_guest_lock_on = xbox_EnvSwitch("RECOMP_GUEST_LOCK", GUEST_LOCK_DEFAULT);
+        g_guest_lock_on = xbox_EnvSwitch("RECOMP_GUEST_LOCK",
+                                         GUEST_LOCK_DEFAULT || recomp_title_one_thread());
     return g_guest_lock_on;
 }
 

@@ -50,6 +50,19 @@ things in 16:9 frames had to follow the wider lens: the constant the game adds t
 projection to bring a speech bubble in front of the letterbox bars (`sub_001540D0`), and the
 black bars of the title's opening, which stop just outside a 4:3 screen (`sub_0005C990`).
 
+**One thread at a time.** The game's CRI sound library keeps its threads out of each other's
+way by raising a thread's priority, at two nesting counts (`sub_0013B0A0`/`sub_0013B0E0`, and
+0x25EFEC in `sub_0013C460`/`sub_0013C480`). That is enough on one CPU only: with threads
+running in parallel mission 0450 froze for good about one run in five. The project asks for
+the guest lock (`recomp_title_threads(ONE_AT_A_TIME)`). A host lock around the first count
+alone was tried and froze it more often, because the second lets one thread release what
+another took.
+
+**The shadow quad's vertex format.** `sub_00151330` and `sub_00151840` draw over the whole
+screen in format 0x1C4 without recording it at 0x264C1C, where the game looks before setting
+a format. If the next object used the format from before the quad, it was drawn as 2D: a red
+shape and missing signs in mission 0250's opening. The overrides clear the record.
+
 ### What the toolkit had wrong
 
 | Seen | Cause |

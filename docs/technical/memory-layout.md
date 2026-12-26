@@ -231,7 +231,9 @@ These counts are `[TRACE swap]` lines from `RECOMP_HLE_D3D8_TRACE_SWAPS=0-1`;
 
 ## Guest threads: one at a time, by strict priority
 
-With the guest lock on (`RECOMP_GUEST_LOCK`, the default on arm64), one guest
+With the guest lock on (`RECOMP_GUEST_LOCK`; the default on arm64, and on every
+host for a title that says `recomp_title_threads(ONE_AT_A_TIME)` in its
+CMakeLists, as Jet Set Radio Future does), one guest
 thread runs lifted code at a time, as on the console's one CPU. Which one is
 the console's rule, and titles depend on it.
 

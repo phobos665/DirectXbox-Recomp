@@ -856,6 +856,15 @@ int recomp_title_keeps_time(void)
     return RECOMP_TITLE_KEEPS_TIME;
 }
 
+#ifndef RECOMP_TITLE_ONE_THREAD
+#define RECOMP_TITLE_ONE_THREAD 0
+#endif
+
+int recomp_title_one_thread(void)
+{
+    return RECOMP_TITLE_ONE_THREAD;
+}
+
 static RecompWideMode g_wide_mode = (RecompWideMode)(RECOMP_TITLE_WIDESCREEN);
 static int            g_wide_register = (RECOMP_TITLE_PROJECTION_REGISTER);
 static unsigned       g_wide_serial;

@@ -335,6 +335,13 @@ void sub_0014D110(void) { sub_0014D110_gen(); jsrf_between_frames(); }
  * widescreen it kept it at 4:3 with the rest of the 2D, and shadows stopped
  * short of both sides of the picture.
  *
+ * And afterwards the vertex format the game believes is set is forgotten.
+ * The game keeps that at 0x264C1C and skips setting a format it thinks it
+ * already has (sub_00155B40), but these two set 0x1C4 without recording it.
+ * When the next object used the format from before the quad, it and every
+ * object after it with that format were drawn as 2D: in mission 0250's opening
+ * 17 were lost and one became a red shape over the picture.
+ *
  * xboxrecomp src/d3d/d3d8_xbox.h; 0 is XBOX_D3D8_2D_AUTO, 1 STRETCH. */
 extern void xbox_D3D8SetTwoDPlacement(int placement, uint32_t tag);
 extern void sub_00151330_gen(void);
@@ -343,12 +350,14 @@ void sub_00151330(void)
 {
     xbox_D3D8SetTwoDPlacement(1, 0x00151330u);
     sub_00151330_gen();
+    *jsrf_mem(0x00264C1Cu) = 0;
     xbox_D3D8SetTwoDPlacement(0, 0);
 }
 void sub_00151840(void)
 {
     xbox_D3D8SetTwoDPlacement(1, 0x00151840u);
     sub_00151840_gen();
+    *jsrf_mem(0x00264C1Cu) = 0;
     xbox_D3D8SetTwoDPlacement(0, 0);
 }
 

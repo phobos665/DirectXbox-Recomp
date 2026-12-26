@@ -182,3 +182,11 @@ endif()
 if(COMMAND recomp_title_widescreen)
     recomp_title_widescreen(HOR_PLUS REGISTER AUTO)
 endif()
+
+# Its CRI sound library keeps threads out of each other's way by raising a
+# thread's priority, which is enough on the console's one CPU. With threads
+# really running at once two of them could both be inside, and a mission froze
+# for good (0450 most often, 0410 once).
+if(COMMAND recomp_title_threads)
+    recomp_title_threads(ONE_AT_A_TIME)
+endif()

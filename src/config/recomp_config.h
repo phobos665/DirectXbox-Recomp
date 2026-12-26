@@ -142,6 +142,11 @@ unsigned       recomp_widescreen_title_serial(void);
  * offered only 60, 30 and adaptive in the launcher and on F10. */
 int            recomp_title_keeps_time(void);
 
+/* Whether the title needs its threads to run one at a time, as on the
+ * console's one CPU: recomp_title_threads(ONE_AT_A_TIME) in its CMakeLists.
+ * The default for RECOMP_GUEST_LOCK on hosts where that is otherwise off. */
+int            recomp_title_one_thread(void);
+
 /* The 4:3-to-16:9 Hor+ factor, (4/3)/(16/9): the projection's x scale is
  * multiplied by it, which widens the horizontal field of view and leaves
  * the vertical alone. */

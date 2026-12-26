@@ -114,6 +114,26 @@ function(recomp_title_timing KIND)
     endif()
 endfunction()
 
+# How the title's threads run, said once in its CMakeLists:
+#
+#     recomp_title_threads(ONE_AT_A_TIME)   # as on the console's one CPU
+#
+# The guest lock (RECOMP_GUEST_LOCK) on by default for this title, on every
+# host and not only on ARM. It is for a title whose threads keep each other
+# out by priority alone, which holds on one CPU and nowhere else: Jet Set
+# Radio Future's CRI sound library froze missions on x86-64 without it. The
+# environment still wins, so RECOMP_GUEST_LOCK=0 compares the two.
+function(recomp_title_threads KIND)
+    if(KIND STREQUAL "ONE_AT_A_TIME")
+        target_compile_definitions(xbox_config PRIVATE RECOMP_TITLE_ONE_THREAD=1)
+    else()
+        message(FATAL_ERROR "recomp_title_threads: \"${KIND}\" is not ONE_AT_A_TIME")
+    endif()
+    if(ARGN)
+        message(FATAL_ERROR "recomp_title_threads: unexpected \"${ARGN}\"")
+    endif()
+endfunction()
+
 # Absent from a prebuilt engine package, which carries no tests.
 if(EXISTS ${CMAKE_CURRENT_LIST_DIR}/../../tests/config_smoke)
     add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/config_smoke
