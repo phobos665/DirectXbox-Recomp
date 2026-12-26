@@ -364,6 +364,10 @@ static void obj_release(w32_object *o)
         free(o->file_path);
     } else if (o->kind == K_FILEMAP) {
         pm_object_release(o->pm);   /* live views keep their memory */
+    } else if (o->kind == K_THREAD) {
+        /* Nothing joins a thread. One that is neither joined nor detached
+         * keeps its stack after it ends. */
+        if (o->thread_joinable) pthread_detach(o->thread);
     }
     pthread_mutex_destroy(&o->lock);
     pthread_cond_destroy(&o->cond);
