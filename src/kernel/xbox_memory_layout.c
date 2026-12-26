@@ -5179,14 +5179,27 @@ static uint32_t xbox_ContiguousAlloc_unlocked(uint32_t size, uint32_t alignment)
     if (alignment < XBOX_CONTIG_PAGE) alignment = XBOX_CONTIG_PAGE;
     span = contig_round(size ? size : 1u);
 
-    /* First fit among freed blocks. Only a block that already starts on the
-     * alignment is taken: every block starts on a page, and asking for more
-     * than a page is rare enough that the bump pointer can serve it. */
+    /* First fit among free blocks. One that starts off the alignment is used
+     * from its first aligned page, and the pages before that stay free.
+     * Burnout 2 pins physical ranges up to the top of the window before it
+     * creates its device, so everything else has to come out of the one hole
+     * left below them. Taking only blocks that already started on the
+     * alignment, a 4 KB allocation at the hole's start was enough to refuse it
+     * the back buffer with 34 MB free, and CreateDevice failed. */
     for (i = 0; i < g_contig_block_count; i++) {
-        uint32_t spare;
-        if (!g_contig_blocks[i].free || g_contig_blocks[i].span < span ||
-            (g_contig_blocks[i].addr & (alignment - 1u)))
+        uint32_t lead, spare;
+        if (!g_contig_blocks[i].free)
             continue;
+        lead = (0u - g_contig_blocks[i].addr) & (alignment - 1u);
+        if (lead > g_contig_blocks[i].span || g_contig_blocks[i].span - lead < span)
+            continue;
+        if (lead) {
+            if (!contig_insert(i + 1, g_contig_blocks[i].addr + lead, 0u,
+                               g_contig_blocks[i].span - lead, 1))
+                continue;                       /* the table is full */
+            g_contig_blocks[i].span = lead;
+            i++;
+        }
         spare = g_contig_blocks[i].span - span;
         if (spare >= XBOX_CONTIG_PAGE &&
             contig_insert(i + 1, g_contig_blocks[i].addr + span, 0u, spare, 1))
