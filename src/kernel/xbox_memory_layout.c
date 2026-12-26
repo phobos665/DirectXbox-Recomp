@@ -1364,6 +1364,7 @@ static void guest_lock_report(int64_t now)
 #define GL_PRIO_SLOTS 64
 static struct { volatile DWORD tid; volatile int32_t prio; } s_gl_prio[GL_PRIO_SLOTS];
 static volatile LONG s_gl_waiting_at[GL_PRIO_HOST - GL_PRIO_MIN + 1];
+static void guest_rerank(DWORD tid, int32_t prio);
 
 void xbox_GuestLockNotePriority(DWORD tid, int32_t prio)
 {
@@ -1386,6 +1387,7 @@ void xbox_GuestLockNotePriority(DWORD tid, int32_t prio)
             (have == 0 && InterlockedCompareExchange((volatile LONG *)&s_gl_prio[i].tid,
                                                      (LONG)tid, 0) == 0)) {
             s_gl_prio[i].prio = prio;
+            guest_rerank(tid, prio);
             return;
         }
     }
@@ -1441,10 +1443,10 @@ static volatile DWORD s_gl_waiter_tid[GL_PRIO_HOST - GL_PRIO_MIN + 1];
  * preempted at its return, as on the console (xbox_GuestLockRestoreForKernel). */
 static volatile int64_t s_gl_wait_since[GL_PRIO_HOST - GL_PRIO_MIN + 1];
 
-static void guest_wait_begin(int32_t prio)
+static void guest_wait_begin(DWORD tid, int32_t prio)
 {
     if (prio < GL_PRIO_HOST) {
-        s_gl_waiter_tid[prio - GL_PRIO_MIN] = GetCurrentThreadId();
+        s_gl_waiter_tid[prio - GL_PRIO_MIN] = tid;
         s_gl_wait_since[prio - GL_PRIO_MIN] = host_time_ns();
     }
     InterlockedIncrement(&s_gl_waiting_at[prio - GL_PRIO_MIN]);
@@ -1552,27 +1554,16 @@ typedef struct guest_rec {
     volatile LONG      parked;       /* in guest_park_if_asked's wait */
     volatile LONG      woken;        /* resumed, counted as waiting at wake_prio */
     volatile int32_t   wake_prio;
+    volatile LONG      waiting;      /* counted as waiting for the lock at wait_prio */
+    volatile int32_t   wait_prio;
+    volatile LONG      started;      /* it has been let run at least once */
+    int                ready;        /* cs and cv exist: they outlive the thread */
     CRITICAL_SECTION   cs;
     CONDITION_VARIABLE cv;
 } guest_rec;
 #define GUEST_RECS 64
 static guest_rec             s_recs[GUEST_RECS];
 static RECOMP_TLS guest_rec *t_rec;
-
-static void guest_rec_register(void)
-{
-    DWORD me = GetCurrentThreadId();
-    int i;
-    if (t_rec)
-        return;
-    for (i = 0; i < GUEST_RECS; i++)
-        if (InterlockedCompareExchange((volatile LONG *)&s_recs[i].tid, (LONG)me, 0) == 0) {
-            InitializeCriticalSection(&s_recs[i].cs);
-            InitializeConditionVariable(&s_recs[i].cv);
-            t_rec = &s_recs[i];
-            return;
-        }
-}
 
 static guest_rec *guest_rec_find(DWORD tid)
 {
@@ -1583,6 +1574,145 @@ static guest_rec *guest_rec_find(DWORD tid)
     return NULL;
 }
 
+static guest_rec *guest_rec_new(DWORD tid)
+{
+    int i;
+    for (i = 0; tid && i < GUEST_RECS; i++)
+        if (InterlockedCompareExchange((volatile LONG *)&s_recs[i].tid, (LONG)tid, 0) == 0) {
+            if (!s_recs[i].ready) {
+                InitializeCriticalSection(&s_recs[i].cs);
+                InitializeConditionVariable(&s_recs[i].cv);
+                s_recs[i].ready = 1;
+            }
+            return &s_recs[i];
+        }
+    return NULL;
+}
+
+/* Under r->cs: nothing asked, nothing counted. */
+static void guest_rec_clear(guest_rec *r)
+{
+    if (r->req)
+        InterlockedDecrement((volatile LONG *)&g_guest_lock_waiters);
+    if (r->woken)
+        guest_wait_end(r->wake_prio);
+    if (r->waiting)
+        guest_wait_end(r->wait_prio);
+    r->suspend = r->req = r->parked = r->woken = r->started = r->waiting = 0;
+}
+
+/* Thread `tid` has been given a new priority. If it is waiting for the lock it
+ * moves to its new place in the queue now, as the console moves a ready thread
+ * whose priority changes, and one raised above the caller preempts it at the
+ * return of the call that raised it (s_gl_wait_since).
+ *
+ * It used to stay where it was when it began to wait. CRI's library raises its
+ * file server from -2 to 15 and spins until the server has answered; a server
+ * already waiting at -2 never got the lock from that spin, and the title stood
+ * still until the starvation valve let it in, 500 ms later -- BLiNX, at the
+ * start of its movies. */
+static void guest_rerank(DWORD tid, int32_t prio)
+{
+    guest_rec *r = guest_rec_find(tid);
+    if (!r)
+        return;
+    EnterCriticalSection(&r->cs);
+    if (r->tid == tid && r->woken && r->wake_prio != prio) {
+        guest_wait_begin(tid, prio);
+        guest_wait_end(r->wake_prio);
+        r->wake_prio = prio;
+    }
+    if (r->tid == tid && r->waiting && r->wait_prio != prio) {
+        guest_wait_begin(tid, prio);
+        guest_wait_end(r->wait_prio);
+        r->wait_prio = prio;
+    }
+    LeaveCriticalSection(&r->cs);
+}
+
+/* The calling thread starts, and stops, waiting for the lock. A guest thread
+ * is counted through its record, so that guest_rerank can move it; the
+ * priority is read under r->cs, after which any change finds it waiting. */
+static void guest_self_wait_begin(int32_t prio)
+{
+    guest_rec *r = g_guest_thread ? t_rec : NULL;
+    if (!r) {
+        guest_wait_begin(GetCurrentThreadId(), prio);
+        return;
+    }
+    EnterCriticalSection(&r->cs);
+    r->wait_prio = guest_my_priority();
+    r->waiting = 1;
+    guest_wait_begin(r->tid, r->wait_prio);
+    LeaveCriticalSection(&r->cs);
+}
+
+static void guest_self_wait_end(int32_t prio)
+{
+    guest_rec *r = g_guest_thread ? t_rec : NULL;
+    if (!r) {
+        guest_wait_end(prio);
+        return;
+    }
+    EnterCriticalSection(&r->cs);
+    if (r->waiting) {
+        r->waiting = 0;
+        guest_wait_end(r->wait_prio);
+    }
+    LeaveCriticalSection(&r->cs);
+}
+
+/* The calling guest thread is about to end: its record is free for another.
+ * Without this the 65th thread a title created had none, and was suspended
+ * wherever it stood. */
+void xbox_GuestThreadExiting(void)
+{
+    guest_rec *r = t_rec;
+    if (!r)
+        return;
+    t_rec = NULL;
+    EnterCriticalSection(&r->cs);
+    guest_rec_clear(r);
+    r->tid = 0;
+    LeaveCriticalSection(&r->cs);
+}
+
+/* The calling thread's own record: the one its creator made
+ * (xbox_GuestThreadCreated), or a new one for the main thread. */
+static void guest_rec_register(void)
+{
+    if (t_rec)
+        return;
+    t_rec = guest_rec_find(GetCurrentThreadId());
+    if (!t_rec && (t_rec = guest_rec_new(GetCurrentThreadId())) != NULL)
+        t_rec->started = 1;
+}
+
+/* A guest thread has been created, and is still suspended by CreateThread.
+ *
+ * Its record has to exist before it can run. It used to be made by the thread
+ * itself, on its first lines, and a thread resumed and suspended again before
+ * it got there was not known yet: it was stopped with SuspendThread, wherever
+ * its start-up had got to. That can be inside the loader lock, and then the
+ * next LoadLibrary or CreateThread in the process waits for good. CRI's
+ * sound library does this to its spinner as it starts, and Marvel vs. Capcom 2
+ * stopped at its first sound, with the audio device just opened. */
+void xbox_GuestThreadCreated(HANDLE thread)
+{
+    DWORD tid = GetThreadId(thread);
+    guest_rec *r;
+    if (!xbox_GuestLockOn() || !g_guest_cs_ready)
+        return;
+    r = guest_rec_find(tid);        /* left by a thread that had this id */
+    if (r) {
+        EnterCriticalSection(&r->cs);
+        guest_rec_clear(r);
+        LeaveCriticalSection(&r->cs);
+    } else {
+        guest_rec_new(tid);
+    }
+}
+
 /* At a safe point, not holding the lock: park while suspended.
  *
  * A resume counts the thread as waiting for the lock at once, at its
@@ -1591,8 +1721,8 @@ static guest_rec *guest_rec_find(DWORD tid)
  * count reaches 0. Otherwise the gap is a window in which a lower-priority
  * thread takes a free lock ahead of it -- BLiNX's main thread taking the
  * lock while the priority-2 spinner it should yield to was still waking.
- * 1 and *prio when that happened, and the caller is then a waiter already. */
-static int guest_park_if_asked(int32_t *prio)
+ * 1 when that happened, and the caller is then a waiter already. */
+static int guest_park_if_asked(void)
 {
     guest_rec *r = t_rec;
     int counted = 0;
@@ -1611,7 +1741,8 @@ static int guest_park_if_asked(int32_t *prio)
     }
     if (r->woken) {
         r->woken = 0;
-        *prio = r->wake_prio;
+        r->wait_prio = r->wake_prio;
+        r->waiting = 1;
         counted = 1;
     }
     LeaveCriticalSection(&r->cs);
@@ -1633,6 +1764,15 @@ int xbox_GuestThreadSuspend(HANDLE thread, DWORD *prev)
     if (!r)
         return 0;                   /* not a running guest thread */
     EnterCriticalSection(&r->cs);
+    if (r->tid != GetThreadId(thread)) {    /* it ended meanwhile */
+        LeaveCriticalSection(&r->cs);
+        return 0;
+    }
+    if (!r->started) {              /* never run: it holds nothing */
+        *prev = SuspendThread(thread);
+        LeaveCriticalSection(&r->cs);
+        return 1;
+    }
     *prev = (DWORD)r->suspend++;
     if (r->woken) {
         /* Resumed and suspended again before it woke (BLiNX does this to
@@ -1661,6 +1801,17 @@ int xbox_GuestThreadResume(HANDLE thread, DWORD *prev)
     if (!r || r == t_rec)
         return 0;
     EnterCriticalSection(&r->cs);
+    if (r->tid != GetThreadId(thread)) {    /* it ended meanwhile */
+        LeaveCriticalSection(&r->cs);
+        return 0;
+    }
+    if (!r->started) {              /* CreateThread's suspension, and ours before it ran */
+        *prev = ResumeThread(thread);
+        if (*prev <= 1)
+            r->started = 1;
+        LeaveCriticalSection(&r->cs);
+        return 1;
+    }
     if (r->suspend == 0) {
         LeaveCriticalSection(&r->cs);
         return 0;                   /* not suspended by us: ResumeThread's */
@@ -1674,7 +1825,7 @@ int xbox_GuestThreadResume(HANDLE thread, DWORD *prev)
         if (r->parked && !r->woken) {
             r->wake_prio = guest_priority_of(r->tid);
             r->woken = 1;
-            guest_wait_begin(r->wake_prio);
+            guest_wait_begin(r->tid, r->wake_prio);
         }
         WakeAllConditionVariable(&r->cv);
     }
@@ -1846,11 +1997,11 @@ static void guest_cs_enter_ex(int keep_turn)
         int waiting = 0, kept = 0, aside = 0;
         int32_t prio = guest_my_priority();
         int64_t since = host_time_ns();
-        waiting = guest_park_if_asked(&prio);
+        waiting = guest_park_if_asked();
         for (;;) {
             if (!TryEnterCriticalSection(&g_guest_cs)) {
                 if (!waiting) {
-                    guest_wait_begin(prio);
+                    guest_self_wait_begin(prio);
                     waiting = 1;
                 }
                 EnterCriticalSection(&g_guest_cs);
@@ -1860,7 +2011,7 @@ static void guest_cs_enter_ex(int keep_turn)
                  * reschedule: give the lock back and wait for it. */
                 guest_cs_release();
                 if (!waiting) {
-                    guest_wait_begin(prio);
+                    guest_self_wait_begin(prio);
                     waiting = 1;
                 }
                 if (!kept++)
@@ -1868,10 +2019,11 @@ static void guest_cs_enter_ex(int keep_turn)
                 guest_wait_reservation();
                 continue;
             }
+            prio = guest_my_priority();     /* it may have been changed meanwhile */
             if (!keep_turn && g_guest_thread && guest_outranked(prio, since)) {
                 guest_cs_release();
                 if (!waiting) {
-                    guest_wait_begin(prio);
+                    guest_self_wait_begin(prio);
                     waiting = 1;
                 }
                 if (!aside++)
@@ -1882,7 +2034,7 @@ static void guest_cs_enter_ex(int keep_turn)
             break;
         }
         if (waiting)
-            guest_wait_end(prio);
+            guest_self_wait_end(prio);
         guest_took();
     } else {
         EnterCriticalSection(&g_guest_cs);   /* recursive: already ours */
@@ -1974,7 +2126,7 @@ int xbox_GuestLockEnterTimed(DWORD ms)
         return 1;
     }
     t0 = host_time_ns();
-    guest_wait_begin(GL_PRIO_HOST);
+    guest_wait_begin(GetCurrentThreadId(), GL_PRIO_HOST);
     deadline = GetTickCount64() + ms;
     for (spins = 0; GetTickCount64() < deadline; ) {
         /* Yield at first, then sleep: a vblank thread waiting out a busy

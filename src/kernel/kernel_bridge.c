@@ -609,6 +609,9 @@ static DWORD WINAPI bridge_thread_main(LPVOID param)
      * stack is still ours to give back. */
     xbox_FreeThreadStack(g_thread_stack_top);
     g_thread_stack_top = 0;
+    xbox_GuestThreadExiting();
+    /* Taken at the top; a thread that ends holding it stops every other one. */
+    xbox_GuestLockLeave();
     return 0;
 }
 
@@ -620,13 +623,23 @@ static HANDLE bridge_spawn_thread(recomp_func_t fn, uint32_t ctx1, int suspended
                                   uint32_t guest_tid)
 {
     struct bridge_thread_start *s = malloc(sizeof(*s));
+    /* With the guest lock on it is known before it runs a line, so that it can
+     * be suspended safely from the start (xbox_GuestThreadCreated). */
+    int known = xbox_GuestLockOn();
     HANDLE th;
 
     if (!s) return NULL;
     s->fn = fn; s->ctx1 = ctx1; s->ctx2 = ctx2; s->stack_top = stack_top;
     s->guest_tid = guest_tid;
 
-    th = CreateThread(NULL, 0, bridge_thread_main, s, suspended ? CREATE_SUSPENDED : 0, NULL);
+    th = CreateThread(NULL, 0, bridge_thread_main, s,
+                      suspended || known ? CREATE_SUSPENDED : 0, NULL);
+    if (th && known) {
+        DWORD prev;
+        xbox_GuestThreadCreated(th);
+        if (!suspended && !xbox_GuestThreadResume(th, &prev))
+            ResumeThread(th);
+    }
     if (!th) free(s);
     /* Record the game thread so a host-tick-driven title's watchdog can sample
      * it via xbox_thread_debug_handle. Harmless for default-model titles: they
@@ -2796,6 +2809,7 @@ static void bridge_PsTerminateSystemThread(void)
          * return the stack -- ExitThread never comes back to bridge_thread_main
          * to do it. */
         xbox_FreeThreadStack(g_thread_stack_top);
+        xbox_GuestThreadExiting();
         g_thread_stack_top = 0;
         ExitThread(exit_status);
     }

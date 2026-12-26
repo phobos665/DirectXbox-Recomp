@@ -172,6 +172,15 @@ endif()
 #     VERBOSE_KERNEL_LOG=1
 # )
 
+# Its CRI sound library's lock raises a thread's priority and keeps its count in
+# a plain global, which is enough on the console's one CPU. With threads really
+# running at once two of them could both be inside: the boosted priority was
+# saved as the one to go back to, and the game waited for good for it to drop
+# (4 of 24 runs, 30 seconds in).
+if(COMMAND recomp_title_threads)
+    recomp_title_threads(ONE_AT_A_TIME)
+endif()
+
 # ── Launcher ────────────────────────────────────────────────────
 # A settings window that writes the per-title settings file and starts
 # the game. Windows only; see "The launcher" in the top-level README.

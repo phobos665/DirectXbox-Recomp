@@ -171,3 +171,11 @@ endif()
 #     ENABLE_ICALL_TRACE=1
 #     VERBOSE_KERNEL_LOG=1
 # )
+
+# Its CRI sound library's lock raises a thread's priority and keeps its count in
+# a plain global, which is enough on the console's one CPU. With threads really
+# running at once two of them could both be inside, and some runs never showed a
+# frame. See "Why: BLiNX's CRI ADX lock" in docs/technical/memory-layout.md.
+if(COMMAND recomp_title_threads)
+    recomp_title_threads(ONE_AT_A_TIME)
+endif()
