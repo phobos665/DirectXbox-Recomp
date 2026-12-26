@@ -218,6 +218,19 @@ float d3d8_depth_bias_scale(void)
     return scale;
 }
 
+static float clamp01(float v)
+{
+    return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v;
+}
+
+/* Both ends are clamped at both limits: a title may draw with MinZ = MaxZ = 0
+ * (or 1), and Vulkan does not allow a viewport depth outside 0..1. */
+void d3d8_offset_depth_range(float offset, float *min_depth, float *max_depth)
+{
+    *min_depth = clamp01(*min_depth + offset);
+    *max_depth = clamp01(*max_depth + offset);
+}
+
 static void update_rasterizer_state(const DWORD *rs, BOOL scissor)
 {
     RhiRasterDesc rd;
