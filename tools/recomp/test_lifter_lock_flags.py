@@ -71,7 +71,9 @@ class LockPrefixFlagsTest(unittest.TestCase):
     def test_lock_xadd_is_not_flags_undefined(self):
         """The list membership the bug lived in."""
         self.assertNotIn("lock xadd", _FLAGS_UNDEFINED)
-        self.assertIn("xadd", _EFLAGS_SETTERS)
+        _, state = lift_basic_block(Lifter(), BasicBlock(
+            start=0, instructions=_release_sequence("lock xadd")[:1]))
+        self.assertEqual(state[0], "add")
 
     def test_locked_and_unlocked_xadd_lift_the_same_branch(self):
         """`lock xadd` + jne must produce the same condition as `xadd` + jne.
