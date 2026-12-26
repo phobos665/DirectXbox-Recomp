@@ -220,6 +220,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     add_subdirectory(tests/kernel_file_relative) # delete and query relative to a folder handle
     add_subdirectory(tests/kernel_handle_dup)   # NtDuplicateObject's token, either file backend
     add_subdirectory(tests/kernel_tz_setting)   # the EEPROM time zone is the host's
+    add_subdirectory(tests/kernel_file_shared_handle) # two threads reading through one handle
     add_subdirectory(tests/kernel_arg_abi)       # argument sizes and registers of the exports
     add_subdirectory(tests/kernel_unwind)        # RtlUnwind on a worker's stack
     add_subdirectory(tests/kernel_data_exports)  # KeSystemTime and the other exports that are variables
