@@ -60,6 +60,43 @@ _FP = [
     (1e10, 3.0), (1e-10, 3.0), (65536.0, 256.0),
 ]
 
+# Operands for the x87 trig cases. The x87 reduces with a 66-bit pi, so above
+# pi/4 it returns f(x * pi / pi66), not libm's f(x): 1e10 is the vector that
+# first showed it, 355 and pi land near a zero where the shift is many ulps,
+# and 2^63 and up are out of range (st0 kept, nothing pushed, C2 set).
+_FP_TRIG = [
+    (1e10, 1.0), (-1e10, 1.0), (1e15, 1.0), (1e18, 1.0), (2.0**62, 1.0),
+    (-(2.0**62), 1.0), (355.0, 1.0), (-355.0, 1.0),
+    (3.141592653589793, 1.0), (100.0, 1.0), (0.5, 1.0),
+    (2.0**63, 1.0), (-(2.0**63), 1.0), (2.0**64, 1.0), (1e300, 1.0),
+    # inf and NaN: the default NaN with C2 clear (invalid is masked), not
+    # out of range -- put on the hardware oracle rather than assumed.
+    (float("inf"), 1.0), (float("-inf"), 1.0), (float("nan"), 1.0),
+]
+
+# The oracle is the host CPU, and only Intel's x87 reduces with the P3's
+# 66-bit pi. AMD reduces more exactly, so for pi/4 < |x| < 2^63 an AMD host
+# disagrees with the (correct, P3) lift by up to ~1e-6. Those rows have no
+# oracle there and are dropped; the range edges, inf and NaN still run.
+# tests/x87_trig checks the reduction against model.py on any host.
+def _host_x87_is_amd():
+    import platform
+    s = platform.processor()
+    try:
+        with open("/proc/cpuinfo") as f:
+            s += f.read(4096)
+    except OSError:
+        pass
+    return "AuthenticAMD" in s or "HygonGenuine" in s
+
+
+def _trig(rows):
+    if not _host_x87_is_amd():
+        return rows
+    return [r for r in rows
+            if not (3.141592653589793 / 4 < abs(r[0]) < 2.0**63)]
+
+
 # Only for the cases that mask fnstsw down to the condition codes. The
 # status word's low byte carries the exception flags -- invalid is set by
 # a NaN compare -- and those are not modelled, so a case comparing the
@@ -301,6 +338,12 @@ CASES = [
          ['push eax', 'push ecx', 'push eax', 'push ecx', 'movq mm0, qword ptr [esp]', 'push eax', 'push eax', 'push ecx', 'push ecx', 'movq mm1, qword ptr [esp]', 'add esp, 32', 'pxor mm0, mm1', 'push 0', 'push 0', 'movq qword ptr [esp], mm0', 'mov eax, dword ptr [esp+0]', 'add esp, 8', 'emms'], _PAIRS),
     Case("mmx_pavgb", "unsigned byte average rounds up",
          ['push eax', 'push ecx', 'push eax', 'push ecx', 'movq mm0, qword ptr [esp]', 'push eax', 'push eax', 'push ecx', 'push ecx', 'movq mm1, qword ptr [esp]', 'add esp, 32', 'pavgb mm0, mm1', 'push 0', 'push 0', 'movq qword ptr [esp], mm0', 'mov eax, dword ptr [esp+0]', 'add esp, 8', 'emms'], _PAIRS),
+    Case("mmx_pminub", "unsigned byte minimum, not signed",
+         ['push eax', 'push ecx', 'push eax', 'push ecx', 'movq mm0, qword ptr [esp]', 'push eax', 'push eax', 'push ecx', 'push ecx', 'movq mm1, qword ptr [esp]', 'add esp, 32', 'pminub mm0, mm1', 'push 0', 'push 0', 'movq qword ptr [esp], mm0', 'mov eax, dword ptr [esp+0]', 'add esp, 8', 'emms'], _PAIRS),
+    Case("mmx_pmaxub", "unsigned byte maximum, not signed",
+         ['push eax', 'push ecx', 'push eax', 'push ecx', 'movq mm0, qword ptr [esp]', 'push eax', 'push eax', 'push ecx', 'push ecx', 'movq mm1, qword ptr [esp]', 'add esp, 32', 'pmaxub mm0, mm1', 'push 0', 'push 0', 'movq qword ptr [esp], mm0', 'mov eax, dword ptr [esp+0]', 'add esp, 8', 'emms'], _PAIRS),
+    Case("mmx_pmulhuw", "packed unsigned word multiply, high half",
+         ['push eax', 'push ecx', 'push eax', 'push ecx', 'movq mm0, qword ptr [esp]', 'push eax', 'push eax', 'push ecx', 'push ecx', 'movq mm1, qword ptr [esp]', 'add esp, 32', 'pmulhuw mm0, mm1', 'push 0', 'push 0', 'movq qword ptr [esp], mm0', 'mov eax, dword ptr [esp+0]', 'add esp, 8', 'emms'], _PAIRS),
     Case("mmx_pshufw", "word shuffle by immediate",
          ['push eax', 'push ecx', 'push eax', 'push ecx', 'movq mm0, qword ptr [esp]', 'push eax', 'push eax', 'push ecx', 'push ecx', 'movq mm1, qword ptr [esp]', 'add esp, 32', 'pshufw mm0, mm1, 0x1B', 'push 0', 'push 0', 'movq qword ptr [esp], mm0', 'mov eax, dword ptr [esp+0]', 'add esp, 8', 'emms'], _PAIRS),
     Case("mmx_paddw_hi", "the high lane too, not just lane 0",
@@ -488,6 +531,39 @@ CASES = [
     Case("btc_flip", "btc complements it", ["btc eax, 5"], _PAIRS),
     Case("btr_reg", "btr with a register bit index, which is taken mod 32",
          ["btr eax, ecx"], _PAIRS),
+    Case("bt_then_operand_changes", "CF is the bit bt saw, not the new value's",
+         ["bt eax, ecx", "mov eax, ecx", "setb al", "movzx eax, al"], _PAIRS),
+    *[Case(op + "_reg16", op + " on a word takes its bit index mod 16",
+           [op + " ax, cx", "sbb ecx, ecx", "xor eax, ecx"], _PAIRS)
+      for op in ("bt", "btr", "bts", "btc")],
+    # A register offset into memory is signed and counts from the operand's
+    # address: 16 zero bytes, a base in the middle, bits -64 to 63.
+    *[Case("bts_mem%d_string" % (size * 8),
+           "bts [mem], reg reaches the element that holds the bit",
+           ["push 0", "push 0", "push 0", "push 0", "movsx eax, al",
+            "sar eax, 1", "bts %s ptr [esp+8], %s" % (name, reg),
+            "pop eax", "pop ecx", "pop edx", "lea eax, [eax+ecx*2]",
+            "lea eax, [eax+edx*4]", "pop edx", "lea eax, [eax+edx*8]"],
+           [(a, 0) for a in (0, 1, 2, 0x1e, 0x20, 0x3e, 0x40, 0x7e, 0x80,
+                             0x9e, 0xc0, 0xe0, 0xfe)])
+      for size, name, reg in ((2, "word", "ax"), (4, "dword", "eax"))],
+
+    # stc/clc/cmc, the rotates and the bit tests write CF and leave the flags
+    # of the compare before them. (SF and PF are undefined after a bit test.)
+    *[Case("carry_only_" + op.split()[0], op.split()[0] + " leaves ZF, SF, PF",
+           ["mov edx, eax", "cmp eax, ecx", op, "lahf", "movzx eax, ah",
+            "and eax, " + ("041h" if op[0] == "b" else "0C5h")], _PAIRS)
+      for op in ("stc", "clc", "cmc", "rol edx, 3", "ror edx, 3", "rcl edx, 3",
+                 "rcr edx, 3", "bt edx, 5", "bts edx, 5", "btr edx, 5",
+                 "btc edx, 5")],
+    *[Case("carry_only_%s_%s" % (op.split()[0], cc),
+           cc + " combines the new CF with the older flags",
+           ["mov edx, eax", "cmp eax, ecx", op, cc + " al", "movzx eax, al"],
+           _PAIRS)
+      for op, ccs in (("cmc", ("seta", "setbe", "setl", "setg")),
+                      ("rol edx, 3", ("seta", "setbe")),
+                      ("bts edx, 5", ("seta", "setbe")))
+      for cc in ccs],
 
     # An x87 compare against a NaN is unordered: C3, C2 and C0 all set. The
     # model reported "equal", so `fucompp; fnstsw ax; test ah,44h; jp` -- how
@@ -503,11 +579,6 @@ CASES = [
           "fprem1", "fnstsw ax", "and eax, 0400h"],
          [(7.5, 3.0), (-7.5, 3.0), (7.5, -3.0), (0.0, 3.0),
           (100.0, 7.0), (2.5, 2.0)], "fpu"),
-
-    # ══ SSE ═════════════════════════════════════════════════════════════════
-    #
-    # All four lanes are compared, which is the whole point: modelling XMM as a
-    # scalar float made movaps move 4 of 16 bytes and nothing noticed.
 
     Case("fpu_nan_unordered",
          "comparing a value with itself is the isnan idiom; NaN is unordered",
@@ -525,6 +596,7 @@ for _op in (
         "psubsb mm0, mm1", "psubsw mm0, mm1", "psubusb mm0, mm1",
         "pavgb mm0, mm1", "pavgw mm0, mm1", "pminsw mm0, mm1",
         "pmaxsw mm0, mm1", "psadbw mm0, mm1",
+        "pminub mm0, mm1", "pmaxub mm0, mm1", "pmulhuw mm0, mm1",
         "cvtps2pi mm0, xmm0", "cvttps2pi mm0, xmm0",
         "pinsrw mm0, ecx, 0", "pextrw edx, mm0, 0"):
     for _consumer, _before, _after in (
@@ -548,6 +620,138 @@ for _name, _setup, _count, _copy, _result in (
         ("rep_copy_dword", ["mov esi, eax", "lea edi, [eax+16]"], 4, "rep movsd", "mov eax, [edi-16]"),
         ("rep_copy_overlap", ["mov esi, eax", "lea edi, [eax+4]"], 3, "rep movsd", "mov eax, [edi-4]"),
         ("rep_copy_backward", ["lea esi, [eax+12]", "lea edi, [eax+28]", "std"], 4, "rep movsd", "mov eax, [edi+4]"),
-        ("rep_copy_zero", ["mov esi, eax", "lea edi, [eax+16]"], 0, "rep movsd", "mov eax, [edi]")):
+        ("rep_copy_zero", ["mov esi, eax", "lea edi, [eax+16]"], 0, "rep movsd", "mov eax, [edi]"),
+        ("rep_load_byte", ["mov esi, eax"], 3, "rep lodsb", "lea eax, [eax+esi*2]"),
+        ("rep_load_word", ["mov esi, eax"], 3, "rep lodsw", "lea eax, [eax+esi*2]"),
+        ("rep_load_dword", ["mov esi, eax"], 3, "rep lodsd", "lea eax, [eax+esi*2]"),
+        ("rep_load_backward", ["lea esi, [eax+12]", "std"], 3, "rep lodsd", "lea eax, [eax+esi*2]"),
+        ("rep_load_zero", ["mov esi, eax"], 0, "rep lodsd", "lea eax, [eax+esi*2]")):
     CASES.append(Case(_name, "REP copy preserves element order, direction and count",
         ["cld"] + _setup + ["mov ecx, %d" % _count, _copy, "cld", _result], _SSE, "sse"))
+
+# Found by the conformance fuzzer. Narrow div/idiv divided edx:eax at 32 bits,
+# cwd and register-form xadd lifted to recomp_unimpl, and rol/ror never wrote
+# CF. Divisors are kept off 0 and -1 and dividends small, so no vector raises
+# a divide error on the real CPU.
+CASES.extend([
+    Case("div_r8", "div cl: al quotient, ah remainder of ax, upper eax kept",
+         ["and eax, 0xFFFF3FFF", "or ecx, 0x40", "div cl"], _PAIRS),
+    Case("div_r16", "div cx: ax quotient, dx remainder of dx:ax",
+         ["mov edx, eax", "shr edx, 18", "or ecx, 0x4000", "div cx",
+          "shl edx, 16", "mov dx, ax", "mov eax, edx"], _PAIRS),
+    Case("idiv_r8", "idiv cl: signed al quotient, ah remainder of ax",
+         ["movsx eax, al", "or ecx, 2", "and ecx, 0xFFFFFFFE", "idiv cl"], _PAIRS),
+    Case("idiv_r16", "idiv cx: signed ax quotient, dx remainder of dx:ax",
+         ["movsx eax, ax", "mov edx, eax", "sar edx, 16",
+          "or ecx, 2", "and ecx, 0xFFFFFFFE", "idiv cx",
+          "shl edx, 16", "mov dx, ax", "mov eax, edx"], _PAIRS),
+    Case("rol_adc", "the bit a rotate wrapped round, read by adc",
+         ["rol ax, 3", "mov ax, cx", "adc al, cl"], _PAIRS),
+    Case("rol_setc", "CF after rol is bit 0 of the result",
+         ["rol eax, 1", "setc dl", "movzx eax, dl"], _PAIRS),
+    Case("ror_setc_r8", "CF after ror is the top bit of the narrow result",
+         ["ror al, 1", "setc dl", "movzx eax, dl"], _PAIRS),
+    Case("cwd", "dx = sign of ax, upper edx kept",
+         ["mov edx, ecx", "cwd", "mov eax, edx"], _PAIRS),
+    Case("xadd_reg", "xadd eax, ecx: eax = sum, ecx = old eax",
+         ["xadd eax, ecx", "sub eax, ecx"], _PAIRS),
+    Case("xadd_reg_old", "xadd eax, ecx: ecx receives the old eax",
+         ["xadd eax, ecx", "mov eax, ecx"], _PAIRS),
+    Case("xadd_same", "xadd eax, eax ends with the sum", ["xadd eax, eax"], _PAIRS),
+    Case("xadd_r8", "xadd al, cl at byte width",
+         ["xadd al, cl", "movzx ecx, cl", "shl ecx, 16", "xor eax, ecx"], _PAIRS),
+    Case("xadd_setz", "ZF after register xadd", ["xadd eax, ecx", "setz dl",
+                                                  "movzx eax, dl"], _PAIRS),
+    Case("xadd_sets_r8", "SF after byte xadd is the byte's sign",
+         ["xadd al, cl", "sets dl", "movzx eax, dl"], _PAIRS),
+])
+
+# Flags the lifter lost, found by putting every flag reader after every flag
+# writer. shld/shrd, the two-operand imul and comiss never wrote CF, a string
+# compare answered ZF and CF alone, and an instruction that writes no flag
+# could make the tracker forget the compare before it. The masks leave out
+# what Intel calls undefined: OF after a shift by more than one.
+def _flags_into_eax(mask):
+    return ["pushfd", "pop eax", "and eax, " + mask]
+
+
+for _name, _op, _mask in (
+        ("shld_1", "shld eax, ecx, 1", "08C5h"), ("shrd_1", "shrd eax, ecx, 1", "08C5h"),
+        ("shld_9", "shld eax, ecx, 9", "0C5h"), ("shrd_9", "shrd eax, ecx, 9", "0C5h"),
+        ("shld_r16", "shld ax, cx, 1", "08C5h"), ("shrd_r16", "shrd ax, cx, 3", "0C5h")):
+    CASES.append(Case("flags_" + _name, "CF, ZF, SF, PF (and OF) of a double shift",
+        [_op] + _flags_into_eax(_mask), _PAIRS))
+for _name, _setup, _count in (
+        ("cmpsb", ["mov esi, esp", "lea edi, [esp+4]"], None),
+        ("cmpsw", ["mov esi, esp", "lea edi, [esp+4]"], None),
+        ("cmpsd", ["mov esi, esp", "lea edi, [esp+4]"], None),
+        ("scasb", ["lea edi, [esp+4]"], None),
+        ("scasd", ["lea edi, [esp+4]"], None),
+        ("repe cmpsb", ["mov esi, esp", "lea edi, [esp+4]"], 4),
+        ("repne scasw", ["lea edi, [esp+4]"], 2)):
+    CASES.append(Case("flags_" + _name.replace(" ", "_"),
+        "a string compare sets every flag as cmp does, at its element's width",
+        ["push esi", "push edi", "push ecx", "push eax"] + _setup
+        + (["mov ecx, %d" % _count] if _count else []) + [_name]
+        + _flags_into_eax("08C5h") + ["add esp, 8", "pop edi", "pop esi"], _PAIRS))
+CASES.extend([
+    Case("imul2_sbb", "CF after a two-operand imul: the product did not fit",
+         ["imul eax, ecx", "sbb eax, eax"], _PAIRS),
+    Case("imul3_adc_r16", "the same for the 16-bit immediate form",
+         ["imul ax, cx, 0101h", "mov eax, 0", "adc eax, 0"], _PAIRS),
+    Case("comiss_sbb", "CF after comiss: below, or unordered",
+         ["movss xmm0, dword ptr [eax]", "comiss xmm0, dword ptr [eax+16]",
+          "sbb eax, eax"], _SSE, "sse"),
+    Case("xlatb_keeps_flags", "a table lookup between a compare and its reader",
+         ["push ebx", "push ecx", "mov ebx, esp", "cmp eax, ecx", "mov al, 0",
+          "xlatb", "setl al", "movzx eax, al", "pop ecx", "pop ebx"], _PAIRS),
+    Case("movntps_keeps_flags", "so does a non-temporal store",
+         ["mov ecx, dword ptr [eax]", "cmp ecx, dword ptr [eax+16]",
+          "movntps xmmword ptr [eax+32], xmm0", "setl al", "movzx eax, al"],
+         _SSE, "sse"),
+])
+
+# cmpxchg8b: compare edx:eax with the qword; on a match ZF=1 and ecx:ebx is
+# stored, else ZF=0 and the qword is loaded into edx:eax. The qword on the
+# stack is ecx:0 (or ecx:1), against edx:eax = 0:eax, so the equal pairs take
+# the store and the rest the reload; the result folds the qword after, ZF and
+# (second case) the reloaded edx into eax. ebx is saved because the GCC
+# harness does not list it as clobbered.
+for _name, _hi, _fold in (
+        ("cmpxchg8b_lo", "0", []),
+        ("cmpxchg8b_hi_mismatch", "1", ["shl edx, 4", "add eax, edx"])):
+    CASES.append(Case(_name, "cmpxchg8b stores ecx:ebx or reloads edx:eax, ZF says which",
+        ["push ebx", "push " + _hi, "push ecx", "xor edx, edx",
+         "mov ebx, 0xA5A5A5A5", "mov ecx, 0x5A5A5A5A",
+         "lock cmpxchg8b qword ptr [esp]", "setz cl", "movzx ecx, cl",
+         "xor eax, dword ptr [esp]", "add eax, dword ptr [esp+4]",
+         "add eax, ecx"] + _fold + ["add esp, 8", "pop ebx"], _PAIRS))
+
+# The other instructions a lock prefix is allowed on, at every width, and the
+# exchange family's narrow and register forms and their flags. The memory
+# operand is eax on the stack (ecx for cmpxchg, so that some pairs match);
+# afterwards SF and OF are folded in through edx, and CF through the adc.
+_FOLD_FLAGS = ["mov edx, 0", "sets dl", "seto dh", "adc dword ptr [esp], 0"]
+for _ptr, _src in (("byte", "cl"), ("word", "cx"), ("dword", "ecx")):
+    _mem = _ptr + " ptr [esp]"
+    for _asm in (["lock %s %s, %s" % (_op, _mem, _src) for _op in
+                  ("add", "or", "adc", "sbb", "and", "sub", "xor", "xadd")]
+                 + ["lock %s %s" % (_op, _mem) for _op in ("inc", "dec", "neg", "not")]
+                 + ["xadd %s, %s" % (_mem, _src)]):
+        CASES.append(Case(_asm.replace(" ptr [esp]", "").replace(",", "").replace(" ", "_"),
+            _asm + ": the unlocked result and flags",
+            ["push eax", "cmp eax, ecx", _asm] + _FOLD_FLAGS
+            + ["pop eax", "lea eax, [eax + edx*8]", "lea eax, [eax + ecx*4]"], _PAIRS))
+    CASES.append(Case("cmpxchg_" + _ptr, "cmpxchg at this width, and its flags are cmp's",
+        ["push ecx", "mov edx, 0x5A5A5A5A",
+         "lock cmpxchg %s, %s" % (_mem, _src.replace("c", "d", 1))] + _FOLD_FLAGS
+        + ["pop ecx", "lea eax, [eax + edx*8]", "lea eax, [eax + ecx*4]"], _PAIRS))
+    CASES.append(Case("cmpxchg_reg_" + _ptr, "cmpxchg on a register",
+        ["push 0", "mov edx, 0x5A5A5A5A",
+         "cmpxchg %s, %s" % (_src, _src.replace("c", "d", 1))] + _FOLD_FLAGS
+        + ["pop edx", "lea eax, [eax + edx*8]", "lea eax, [eax + ecx*4]"], _PAIRS))
+for _op in ("bts", "btr", "btc"):
+    CASES.append(Case("lock_" + _op, "a locked bit test and its carry",
+        ["push eax", "and ecx, 31", "lock %s dword ptr [esp], ecx" % _op,
+         "sbb edx, edx", "lock %s dword ptr [esp], 5" % _op, "adc edx, 0",
+         "pop eax", "lea eax, [eax + edx*8]"], _PAIRS))

@@ -108,6 +108,8 @@ volatile uint64_t g_icall_count;
 ptrdiff_t g_xbox_mem_offset;
 void recomp_icall_fail_log(uint32_t va) { (void)va; }
 void recomp_unimpl(const char *text, uint32_t va) { (void)text; (void)va; }
+uint32_t recomp_eflags_push(void) { return 0x202u; }
+void recomp_eflags_pop(uint32_t eflags) { (void)eflags; }
 
 #if defined(_MSC_VER)
 #define CONF_ALIGN16 __declspec(align(16))

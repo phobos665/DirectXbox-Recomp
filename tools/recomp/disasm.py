@@ -23,6 +23,10 @@ COND_JUMPS = frozenset({
     "jl", "jge", "jle", "jg", "jcxz", "jecxz",
 }) | LOOP_JUMPS
 
+# Newer CPUs give an F3 prefix a meaning on these, and Capstone names them for
+# it. The Pentium III ignores the prefix.
+_IGNORED_F3 = {"tzcnt": "bsf", "lzcnt": "bsr", "pause": "nop"}
+
 
 @dataclass
 class Instruction:
@@ -190,7 +194,7 @@ class Disassembler:
         insn = Instruction(
             address=cs_insn.address,
             size=cs_insn.size,
-            mnemonic=cs_insn.mnemonic,
+            mnemonic=_IGNORED_F3.get(cs_insn.mnemonic, cs_insn.mnemonic),
             op_str=cs_insn.op_str,
             bytes_hex=cs_insn.bytes.hex(),
         )

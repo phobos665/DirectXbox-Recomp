@@ -413,16 +413,25 @@ _RESULT_SNAPSHOT_SETTERS = frozenset({
 _RESULT_SRC_SETTERS = frozenset({"add", "sub"})
 
 CF_TRACKED = frozenset({
-    "add", "sub", "adc", "sbb", "shl", "shr", "sar",
+    "add", "sub", "adc", "sbb", "shl", "shr", "sar", "shld", "shrd",
 })
 
-# bt reports CF without touching the operand, so its CF can be rebuilt at the
-# consumer by reading the bit again. The other three WRITE the bit they report,
-# so the same read gives the value after the write -- always 1 after bts,
-# always 0 after btr, inverted after btc. Their CF only exists if it was
-# captured before the write, which is what _cf is for, so they are listed
-# separately and _function_needs_cf treats them as CF producers.
-BT_MODIFY = frozenset({"bts", "btr", "btc"})
+# Instructions that write CF and leave the other flags of the setter before
+# them. A `cmp eax, ecx; cmc; ja` needs the new carry and the compare's ZF, so
+# neither state alone answers it: the tracked state becomes ("__cf", [setter,
+# ops]) -- CF from _cf, everything else from that older setter, whose snapshot
+# none of these touches. They used to replace the older state, or clear it,
+# and every reader but a plain jb/jae fell back to the never-assigned _flags.
+#
+# The bit tests write _cf before they modify the bit: read back at the
+# consumer it is always 1 after bts and 0 after btr, and a mov of the operand
+# in between loses it for bt as well.
+CF_ONLY = frozenset({"stc", "clc", "cmc", "bt", "bts", "btr", "btc"})
+# The rotates too, but a rotate by one also defines OF, which is not modelled:
+# ("__cf_of", ...) refuses the conditions that read it.
+CF_ONLY_ROTATES = frozenset({"rol", "ror", "rcl", "rcr"})
+_OF_READERS = frozenset({"jo", "jno", "jl", "jnge", "jge", "jnl", "jle",
+                         "jng", "jg", "jnle"})
 
 # Arithmetic that writes its destination and leaves ZF as (destination == 0).
 # A join can unify two different setters from this set when they share a
@@ -435,11 +444,9 @@ ZF_FROM_DEST = frozenset({
 
 # Additional instructions that modify EFLAGS (tracked but handled as generic)
 _EFLAGS_SETTERS = frozenset({
-    "shld", "shrd", "rol", "ror", "rcl", "rcr",  # Shifts/rotates set CF
+    "shld", "shrd",
     "bsf", "bsr",       # Bit scan sets ZF
-    "bt", "bts", "btr", "btc",  # Bit test sets CF
-    "cmpxchg",           # Compare-and-exchange sets ZF
-    "xadd",              # Exchange-and-add sets flags
+    "cmpxchg8b",         # sets ZF and nothing else
 })
 
 # Instructions with undefined/unpredictable flags (clear tracking)
@@ -448,7 +455,6 @@ _FLAGS_UNDEFINED = frozenset({
     # they say whether the product fitted -- so it is a FLAG_SETTER now, with
     # a rule for those two and none for the rest (see _one_operand_multiply).
     "div", "idiv",  # Flags undefined
-    "rdtsc", "cpuid",      # Special instructions
     # "lock xadd" was here, described as complex flag behaviour. It is not:
     # LOCK only makes the read-modify-write atomic and leaves xadd's flags
     # exactly as the unlocked form sets them, from the sum. Listing it here
@@ -495,7 +501,8 @@ _EFLAGS_PRESERVE = frozenset({
     # pushfd READS the flags and leaves them alone, so it belongs here.
     # popfd does NOT -- see _FLAGS_UNDEFINED.
     "pushfd", "pushal", "pushad", "popal", "popad",
-    "sgdt", "ljmp", "sfence",
+    "sgdt", "ljmp", "sfence", "lfence", "mfence", "wbinvd",
+    "rdtsc", "cpuid", "xlat", "xlatb", "in", "out", "stmxcsr", "ldmxcsr",
     # SSE scalar float
     "movss", "movsd",
     "addss", "subss", "mulss", "divss",
@@ -504,7 +511,7 @@ _EFLAGS_PRESERVE = frozenset({
     "minsd", "maxsd", "sqrtsd",
     "cvtsi2ss", "cvtss2si", "cvttss2si",
     "cvtsi2sd", "cvtsd2si", "cvttsd2si",
-    "cvtss2sd", "cvtsd2ss",
+    "cvtss2sd", "cvtsd2ss", "cvtpi2ps",
     "cmpss", "cmpsd",
     "cmpltss", "cmpeqss", "cmpleps", "cmpneqss",
     # SSE packed float
@@ -516,7 +523,7 @@ _EFLAGS_PRESERVE = frozenset({
     "cmpps", "cmpneqps",
     "movmskps",
     # SSE2 packed double
-    "movapd", "movupd",
+    "movapd", "movupd", "movntps", "movntpd", "movntdq", "xorpd",
     "addpd", "subpd", "mulpd", "divpd",
     # SSE/MMX integer
     "movd", "movq", "movntq",
@@ -525,7 +532,7 @@ _EFLAGS_PRESERVE = frozenset({
     "paddb", "paddw", "paddd", "paddq",
     "psubb", "psubw", "psubd",
     "paddsb", "paddsw", "paddusb", "psubsb", "psubsw", "psubusb",
-    "pavgb", "pavgw", "pminsw", "pmaxsw", "psadbw",
+    "pavgb", "pavgw", "pminsw", "pmaxsw", "pminub", "pmaxub", "psadbw",
     "pmullw", "pmulhw", "pmulhuw", "pmaddwd",
     "pand", "pandn", "por", "pxor",
     "pcmpeqb", "pcmpeqw", "pcmpeqd",
@@ -594,8 +601,10 @@ def zf_expression(flag_state):
     if setter in _RESULT_SNAPSHOT_SETTERS:
         # These snapshot the result itself into _fa (see _make_condition).
         return "(_fa == 0)"
-    if setter in ("inc", "dec") and ops:
-        return f"({_fmt_operand_read(ops[0])} == 0)"
+    if setter in ("inc", "dec", "cmpxchg8b") and ops:
+        return "(_fa == 0)"
+    if setter in ("__cf", "__cf_of"):
+        return zf_expression(tuple(ops)) if ops[0] != "__zf_from_dest" else None
     return None
 
 
@@ -609,6 +618,30 @@ def _make_condition(jcc, flag_setter, flag_ops):
     if not cond_info:
         return None
     cmp_macro, test_macro, desc = cond_info
+
+    # CF is newer than the rest of the flags (see CF_ONLY).
+    if flag_setter in ("__cf", "__cf_of"):
+        if jcc in ("jb", "jnae", "jc"):
+            return "_cf", desc
+        if jcc in ("jae", "jnb", "jnc"):
+            return "!_cf", desc
+        if flag_setter == "__cf_of" and jcc in _OF_READERS:
+            return None
+        older, older_ops = flag_ops
+        # "__zf_from_dest" re-reads a register, which this instruction may be
+        # the one that changed.
+        if older in (None, "__zf_from_dest"):
+            return None
+        both = jcc in ("jbe", "jna", "ja", "jnbe")
+        rest = _make_condition("je" if both else jcc, older, older_ops)
+        # A rule that needs the older carry has lost it.
+        if rest is None or "_cf" in rest[0]:
+            return None
+        if jcc in ("jbe", "jna"):
+            return f"(_cf || {rest[0]})", desc
+        if jcc in ("ja", "jnbe"):
+            return f"(!_cf && !{rest[0]})", desc
+        return rest
 
     # A join whose predecessors disagree on which instruction set the flags,
     # but agree that the zero flag came from the same destination register.
@@ -803,7 +836,7 @@ def _make_condition(jcc, flag_setter, flag_ops):
     # operand is rebuilt from them, and everything is done in the unsigned
     # type of the operand's width so nothing in the C can overflow. adc and
     # sbb need the carry-in as well, which is gone once they have written, so
-    # they compute OF where they run and leave it in _fb -- the place inc and
+    # they (and shld/shrd) compute OF where they run and leave it in _fb -- the place inc and
     # dec already leave theirs. neg overflows only on the most negative value,
     # which it maps to itself. A shift by one defines OF from the result: shr
     # from the operand's old top bit (now one below the top), shl from the
@@ -825,7 +858,7 @@ def _make_condition(jcc, flag_setter, flag_ops):
             return "0"
         elif flag_setter == "neg":
             return f"(_fa == 0x{1 << _sf_top:X}u)"
-        elif flag_setter in ("adc", "sbb"):
+        elif flag_setter in ("adc", "sbb", "shld", "shrd"):
             return "_fb"
         elif flag_setter == "shr":
             return _top_bit("_fa << 1")
@@ -923,7 +956,7 @@ def _make_condition(jcc, flag_setter, flag_ops):
                 if jcc == "jno":
                     return f"({of} == 0)", desc
                 if flag_setter in ("add", "adc", "sbb", "neg",
-                                   "shl", "sal", "shr"):
+                                   "shl", "sal", "shr", "shld", "shrd"):
                     less = f"((_fas < 0) != ({of} != 0))"
                     return {"jl": less, "jnge": less,
                             "jge": f"!{less}", "jnl": f"!{less}",
@@ -1159,92 +1192,12 @@ def _make_condition(jcc, flag_setter, flag_ops):
             return f"({slhs} >= 0)", desc
         return None
 
-    # ── rol/ror/rcl/rcr: rotation, only CF/OF affected ──
-    if flag_setter in ("rol", "ror", "rcl", "rcr"):
-        # rcl/rcr leave their carry-out in _cf (RC_ROT writes it back), and
-        # _function_needs_cf declares _cf for any function containing them.
-        if flag_setter in ("rcl", "rcr"):
-            if jcc in ("jb", "jnae", "jc"):
-                return "_cf", desc
-            if jcc in ("jae", "jnb", "jnc"):
-                return "!_cf", desc
-        # ZF/SF not modified by rotations - can't resolve most conditions
-        return None
-
-    # ── bsf/bsr: bit scan, ZF set if source is zero ──
-    # ── bt/bts/btr/btc: bit test, sets CF ──
-    if flag_setter in ("bt", "bts", "btr", "btc"):
-        # THE THREE THAT WRITE THE BIT CANNOT BE REBUILT BY READING IT.
-        #
-        # Every form below answers CF by reading the tested bit a second time,
-        # at the consumer. That is exact for `bt`, which reports the bit and
-        # leaves it alone. bts/btr/btc report the bit and then MODIFY it, so by
-        # the time the consumer looks, the answer is the value they wrote:
-        # always 1 after bts, always 0 after btr, inverted after btc. The
-        # test-and-set idiom -- "did I just claim this, or was it already
-        # taken?" -- therefore always answered "already taken" after bts and
-        # "free" after btr, with no way for guest code to observe the truth.
-        #
-        # The lift already captures the pre-write value into _cf (see the
-        # bt/bts/btr/btc arm of _lift_misc), and _function_needs_cf now counts
-        # these three as CF producers so that capture is always emitted when a
-        # carry condition consumes it. So answer from the snapshot.
-        if flag_setter in BT_MODIFY:
-            if jcc in ("jb", "jnae", "jc"):
-                return "_cf", desc
-            if jcc in ("jae", "jnb", "jnc"):
-                return "!_cf", desc
-            return None
-        if rhs is None:
-            return None
-        # Same bit-string rule as the lifter above: a memory bit base with a
-        # register offset addresses a string, so the dword is chosen by
-        # offset/32 and only then is the bit offset%32. This is the half that
-        # does the testing -- MSVC's strpbrk loop is "bt [esp], eax" fused with
-        # the jae that follows it.
-        if (len(flag_ops) >= 2 and flag_ops[0].type == "mem"
-                and flag_ops[1].type != "imm"):
-            base = _fmt_mem(flag_ops[0])
-            off = _fmt_operand_read(flag_ops[1])
-            bit = (f"((MEM32(({base}) + (((int32_t)({off}) >> 5) * 4))"
-                   f" >> (({off}) & 31)) & 1)")
-            if jcc in ("jb", "jnae", "jc"):
-                return bit, desc
-            if jcc in ("jae", "jnb", "jnc"):
-                return f"!{bit}", desc
-            return None
-        if jcc in ("jb", "jnae", "jc"):
-            return f"(({lhs} >> ({rhs} & 31)) & 1)", desc
-        if jcc in ("jae", "jnb", "jnc"):
-            return f"!(({lhs} >> ({rhs} & 31)) & 1)", desc
-        return None
-
-    # ── cmpxchg: compares accumulator with dest, sets ZF on match ──
-    if flag_setter == "cmpxchg":
-        # ZF comes from the compare the instruction already did, and the lift
-        # snapshots it into _fa/_fb. Re-reading eax here would test a value
-        # cmpxchg may have just replaced.
-        if jcc in ("je", "jz"):
-            return "(_fa == _fb)", desc
-        if jcc in ("jne", "jnz"):
-            return "(_fa != _fb)", desc
-        return None
-
-    # ── xadd: exchange and add, flags from addition ──
-    if flag_setter == "xadd":
-        # The lift snapshots the sum into _fa/_fas (see the atomic arm of
-        # _lift_misc, the only place an xadd is lifted). Reading the
-        # destination again here tests a different word once its address
-        # register has moved, and a different value once another thread has
-        # touched it.
+    # ── cmpxchg8b: ZF alone, from the compare it did ──
+    if flag_setter == "cmpxchg8b":
         if jcc in ("je", "jz"):
             return "(_fa == 0)", desc
         if jcc in ("jne", "jnz"):
             return "(_fa != 0)", desc
-        if jcc == "js":
-            return "(_fas < 0)", desc
-        if jcc == "jns":
-            return "(_fas >= 0)", desc
         return None
 
     # ── repe cmpsb / repne scasb: string comparison ──
@@ -1262,7 +1215,8 @@ def _make_condition(jcc, flag_setter, flag_ops):
             return "(_cf || _flags != 0)", desc
         if jcc in ("ja", "jnbe"):
             return "(!_cf && _flags == 0)", desc
-        return None
+        # SF, OF and PF from the last pair compared, snapshotted like a cmp's.
+        return _make_condition(jcc, "cmp", flag_ops)
 
     return None
 
@@ -2033,6 +1987,8 @@ class Lifter:
         # ── Misc ──
         if m == "cdq":
             return ["edx = ((int32_t)eax < 0) ? 0xFFFFFFFF : 0; /* cdq */"]
+        if m == "cwd":
+            return ["SET_LO16(edx, (LO16(eax) & 0x8000u) ? 0xFFFFu : 0u); /* cwd */"]
         if m == "cwde":
             return ["eax = SX16(eax); /* cwde */"]
         if m == "cbw":
@@ -2045,8 +2001,11 @@ class Lifter:
         # helper uses `btr` to clear a rounding-control bit of the x87 control
         # word, which is exactly the _control87 shape. Unhandled, they lifted to
         # a comment and the bit was silently left alone.
-        if m in ("bt", "btr", "bts", "btc") and nops >= 2:
+        bit_m = m[5:] if m.startswith("lock ") else m
+        if bit_m in ("bt", "btr", "bts", "btc") and nops >= 2:
             dst, bit = ops[0], ops[1]
+            size = _operand_width(dst) or 4
+            top = size * 8 - 1
 
             # A memory bit base with a *register* offset is a bit string, not a
             # dword: the operand addresses the byte holding bit 0, and the
@@ -2068,36 +2027,42 @@ class Lifter:
             #
             # An immediate offset is genuinely limited to 0..31 within the
             # addressed dword, so it keeps the simple form.
-            if dst.type == "mem" and bit.type != "imm":
-                base = _fmt_mem(dst)
+            #
+            # The element is the operand's size: a word form steps by words,
+            # takes bit offset%16 and reads its register offset as signed 16.
+            if bit.type == "imm":
+                index = f"({_fmt_imm(bit.imm & top)})"
+            else:
                 off = _fmt_operand_read(bit)
-                word = f"MEM32(({base}) + (((int32_t)({off}) >> 5) * 4))"
-                index = f"(({off}) & 31)"
-                out = []
+                index = f"(({off}) & {top})"
+            addr = None
+            if dst.type == "mem":
+                addr = _fmt_mem(dst)
+                if bit.type != "imm":
+                    sx, shift = ("(int16_t)", 4) if size == 2 else ("(int32_t)", 5)
+                    addr = f"({addr}) + (({sx}({off}) >> {shift}) * {size})"
+                value = f"MEM{size * 8}({addr})"
+            else:
+                value = _fmt_operand_read(dst)
+            op = {"btr": "{0} & ~(1u << {1})", "bts": "{0} | (1u << {1})",
+                  "btc": "{0} ^ (1u << {1})"}.get(bit_m)
+            if m != bit_m and op and addr is not None:
+                ctype = f"uint{size * 8}_t"
+                out = [f"{{ volatile {ctype} *_lp = (volatile {ctype} *)XBOX_PTR({addr});"
+                       f" {ctype} _lo = *_lp;",
+                       f"  while (!RECOMP_ATOMIC_CASV{size * 8}(_lp, &_lo,"
+                       f" ({ctype})({op.format('_lo', index)}))) {{}}"]
                 if self.needs_cf:
-                    out.append(f"_cf = (int)(({word} >> {index}) & 1u);"
-                               f" /* {m}: CF = bit */")
-                update = {"btr": f"{word} & ~(1u << {index})",
-                          "bts": f"{word} | (1u << {index})",
-                          "btc": f"{word} ^ (1u << {index})"}.get(m)
-                if update:
-                    out.append(f"{word} = ({update}); /* {m} */")
-                elif not out:
-                    out.append(f"/* bt {insn.op_str}: no CF consumer */")
-                return out
-
-            index = (f"({_fmt_imm(bit.imm)})" if bit.type == "imm"
-                     else f"({_fmt_operand_read(bit)} & 31)")
-            value = _fmt_operand_read(dst)
+                    out.append(f"  _cf = (int)(((uint32_t)_lo >> {index}) & 1u);")
+                return out + [f"}} /* {m} */"]
             out = []
             if self.needs_cf:
                 out.append(f"_cf = (int)(({value} >> {index}) & 1u);"
                            f" /* {m}: CF = bit */")
-            update = {"btr": f"{value} & ~(1u << {index})",
-                      "bts": f"{value} | (1u << {index})",
-                      "btc": f"{value} ^ (1u << {index})"}.get(m)
-            if update:
-                out.append(_fmt_operand_write(dst, f"({update})")
+            if op:
+                update = op.format(value, index)
+                out.append((f"{value} = ({update});" if dst.type == "mem"
+                            else _fmt_operand_write(dst, f"({update})"))
                            + f" /* {m} */")
             elif not out:
                 out.append(f"/* bt {insn.op_str}: no CF consumer */")
@@ -2141,10 +2106,6 @@ class Lifter:
             return self._lift_shld(insn, ops)
         if m == "shrd":
             return self._lift_shrd(insn, ops)
-        if m == "bt":
-            if len(ops) >= 2:
-                return [f"/* bt {_fmt_operand_read(ops[0])}, {_fmt_operand_read(ops[1])} - bit test */"]
-            return [f"/* bt {insn.op_str} */"]
         if m == "emms":
             # A statement rather than a comment: emms genuinely has no
             # effect here (mm/x87 aliasing is not modelled), and a
@@ -2338,46 +2299,20 @@ class Lifter:
         # costs nothing extra to make safe here.
         atomic_m = m[5:] if m.startswith("lock ") else m
         if atomic_m in ("xadd", "cmpxchg") and len(ops) >= 2:
-            width = _operand_width(ops[0]) or 4
-            if width == 4 and ops[0].type == "mem":
-                addr = _fmt_mem(ops[0])
-                src = _fmt_operand_read(ops[1])
-                if atomic_m == "xadd":
-                    # dst = dst + src, and src receives dst's old value.
-                    #
-                    # The flags are the sum's, and the sum is snapshotted into
-                    # _fa here rather than re-read from the destination at the
-                    # jcc. Re-reading was wrong twice over. The address can
-                    # change between the two: Sid Meier's Pirates! releases a
-                    # reference with `lock xadd [edi], eax / pop edi / jne`, so
-                    # the branch tested whatever the caller's edi pointed at,
-                    # and every child added to a UI node was destroyed on the
-                    # spot. And the word itself can change: guest threads run
-                    # in parallel on Windows, so another thread's AddRef or
-                    # Release between the atomic and the re-read decides this
-                    # thread's branch -- two releases can both see zero.
-                    return [
-                        f"{{ uint32_t _src = {src};",
-                        "  uint32_t _old = RECOMP_ATOMIC_ADD32("
-                        f"XBOX_PTR({addr}), _src);",
-                        "  _fa = _old + _src; _fas = (int32_t)_fa;",
-                        "  " + _fmt_operand_write(ops[1], "_old") + " }"
-                        f"  /* {m} */",
-                    ]
-                # cmpxchg: compare eax with dst; on a match store src, else
-                # load dst into eax. ZF says which happened, and it is
-                # snapshotted rather than recomputed -- eax may have just been
-                # overwritten, so re-reading it to decide the branch would test
-                # the wrong pair.
-                return [
-                    "{ uint32_t _cmp = eax;",
-                    "  uint32_t _old = RECOMP_ATOMIC_CAS32("
-                    f"XBOX_PTR({addr}), _cmp, {src});",
-                    "  _fa = _old; _fb = _cmp;",
-                    "  _fas = (int32_t)_fa; _fbs = (int32_t)_fb;",
-                    "  if (_old != _cmp) eax = _old; }"
-                    f"  /* {m} */",
-                ]
+            return (self._lift_xadd if atomic_m == "xadd"
+                    else self._lift_cmpxchg)(insn, ops, m)
+        if (atomic_m == "cmpxchg8b" and ops and ops[0].type == "mem"):
+            # Both halves in one compare-and-swap: a lock-free list keeps a
+            # pointer in one and a sequence count in the other so that they
+            # change together. ZF is the only flag it writes.
+            return [
+                "{ uint64_t _cmp = ((uint64_t)edx << 32) | eax;",
+                "  uint64_t _old = RECOMP_ATOMIC_CAS64("
+                f"XBOX_PTR({_fmt_mem(ops[0])}), _cmp, ((uint64_t)ecx << 32) | ebx);",
+                "  _fa = (_old != _cmp);",
+                "  if (_fa) { eax = (uint32_t)_old; edx = (uint32_t)(_old >> 32); } }"
+                f"  /* {m} */",
+            ]
 
         # ── Unhandled ──
         #
@@ -2513,9 +2448,11 @@ class Lifter:
         where they came after. So the flags are exactly the unlocked form's,
         taken from the values the atomic update actually used.
 
-        adc and sbb write inside a block of their own, so they are lifted
-        unlocked (correct on one CPU, as the console is), with a note.
+        adc and sbb write inside a block of their own: _lift_locked_carry.
         """
+        if (base in ("adc", "sbb") and len(ops) >= 2
+                and ops[0].type == "mem" and ops[0].mem_size in (1, 2, 4)):
+            return self._lift_locked_carry(ops, base)
         plain = self._lift_unlocked(insn, ops, base)
         if not ops or ops[0].type != "mem" or ops[0].mem_size not in (1, 2, 4):
             return plain                           # register forms: nothing shared
@@ -2536,6 +2473,89 @@ class Lifter:
                  f" while (!RECOMP_ATOMIC_CASV{bits}(_lp, &_lo, _ln));  /* lock {base} */"]
                 + ["  " + s for s in before + after]
                 + ["}"])
+
+    def _lift_locked_carry(self, ops, base):
+        """lock adc/sbb on memory: _carry_arith around a compare-and-swap."""
+        bits = ops[0].mem_size * 8
+        ctype = f"uint{bits}_t"
+        op = "+" if base == "adc" else "-"
+        signs = "~(_lo ^ _s)" if base == "adc" else "(_lo ^ _s)"
+        return [f"{{ volatile {ctype} *_lp = (volatile {ctype} *)XBOX_PTR({_fmt_mem(ops[0])});",
+                f"  {ctype} _lo = *_lp; uint32_t _s = (uint32_t)({_narrow_source(ops)}); uint64_t _t;",
+                f"  do {{ _t = (uint64_t)_lo {op} (uint64_t)_s {op} (uint64_t)_cf; }}"
+                f" while (!RECOMP_ATOMIC_CASV{bits}(_lp, &_lo, ({ctype})_t));  /* lock {base} */",
+                f"  _cf = (int)((_t >> {bits}) & 1);"
+                f" _fb = (({signs} & (_lo ^ (uint32_t)_t)) >> {bits - 1}) & 1u;",
+                f"  _fa = ({ctype})_t; _fas = (int32_t){self._SNAP_SX[ops[0].mem_size]}(_fa); }}"]
+
+    def _lift_xadd(self, insn, ops, m):
+        """dst = dst + src, and src receives dst's old value.
+
+        The flags are an add's, and are snapshotted from the sum here rather
+        than read back from the destination at the jcc. Reading back was wrong
+        twice over. The address can change between the two: Sid Meier's
+        Pirates! releases a reference with `lock xadd [edi], eax / pop edi /
+        jne`, so the branch tested whatever the caller's edi pointed at, and
+        every child added to a UI node was destroyed on the spot. And the word
+        itself can change: guest threads run in parallel on Windows, so
+        another thread's AddRef or Release between the atomic and the re-read
+        decides this thread's branch -- two releases can both see zero.
+        """
+        width = _operand_width(ops[0]) or 4
+        bits, mask, sx = width * 8, self._SNAP_MASK[width], self._SNAP_SX[width]
+        src = _fmt_operand_read(ops[1])
+        out = [f"{{ uint32_t _src = {src};"]
+        if ops[0].type != "mem":
+            out.append(f"  uint32_t _old = {_fmt_operand_read(ops[0])};")
+        elif width == 4:
+            out.append("  uint32_t _old = RECOMP_ATOMIC_ADD32("
+                       f"XBOX_PTR({_fmt_mem(ops[0])}), _src);")
+        else:
+            ctype = f"uint{bits}_t"
+            out += [f"  volatile {ctype} *_lp = (volatile {ctype} *)XBOX_PTR({_fmt_mem(ops[0])});",
+                    f"  {ctype} _old = *_lp;",
+                    f"  while (!RECOMP_ATOMIC_CASV{bits}(_lp, &_old, ({ctype})(_old + _src))) {{}}"]
+        sum_ = "_old + _src" if width == 4 else f"(_old + _src) & {mask}"
+        carry = " _cf = (int)(_fa < _fb);" if self.needs_cf else ""
+        out.append(f"  _fa = {sum_}; _fas = (int32_t){sx}(_fa);"
+                   f" _fb = _src; _fbs = (int32_t){sx}(_fb);{carry}")
+        # The source first: `xadd eax, eax` ends with the sum.
+        out.append("  " + _fmt_operand_write(ops[1], "_old"))
+        if ops[0].type != "mem":
+            out.append("  " + _fmt_operand_write(ops[0], "_fa"))
+        out[-1] += f" }}  /* {m} */"
+        return out
+
+    def _lift_cmpxchg(self, insn, ops, m):
+        """Compare the accumulator with dst; store src on a match, else load dst.
+
+        The flags are those of `cmp accumulator, dst`, snapshotted here: the
+        accumulator may have just been overwritten, so re-reading it at the
+        branch would test the wrong pair.
+        """
+        width = _operand_width(ops[0]) or 4
+        bits, sx = width * 8, self._SNAP_SX[width]
+        acc = {1: "LO8(eax)", 2: "LO16(eax)"}.get(width, "eax")
+        load = {1: "SET_LO8(eax, _old);", 2: "SET_LO16(eax, _old);"}.get(width, "eax = _old;")
+        src = _fmt_operand_read(ops[1])
+        ctype = f"uint{bits}_t"
+        out = [f"{{ uint32_t _cmp = {acc};"]
+        store = ""
+        if ops[0].type != "mem":
+            out.append(f"  uint32_t _old = {_fmt_operand_read(ops[0])};")
+            store = f" else {{ {_fmt_operand_write(ops[0], src)} }}"
+        elif width == 4:
+            out.append("  uint32_t _old = RECOMP_ATOMIC_CAS32("
+                       f"XBOX_PTR({_fmt_mem(ops[0])}), _cmp, {src});")
+        else:
+            out += [f"  {ctype} _old = ({ctype})_cmp;",
+                    f"  (void)RECOMP_ATOMIC_CASV{bits}((volatile {ctype} *)"
+                    f"XBOX_PTR({_fmt_mem(ops[0])}), &_old, ({ctype})({src}));"]
+        carry = " _cf = (int)(_fa < _fb);" if self.needs_cf else ""
+        return out + [
+            "  _fa = _cmp; _fb = _old;"
+            f" _fas = (int32_t){sx}(_fa); _fbs = (int32_t){sx}(_fb);{carry}",
+            f"  if (_old != _cmp) {{ {load} }}{store} }}  /* {m} */"]
 
     def _lift_unlocked(self, insn, ops, base):
         """What the instruction lifts to without its lock prefix."""
@@ -2558,8 +2578,10 @@ class Lifter:
             return ["/* push: no operand */"]
         val = _fmt_operand_read(ops[0])
         # An operand-size prefix makes push move two bytes, not four. (Segment
-        # registers keep a 4-byte slot; _REG_WIDTH does not list them.)
-        if ops[0].type in ("reg", "mem") and _operand_width(ops[0]) == 2:
+        # registers keep a 4-byte slot; _REG_WIDTH does not list them.) An
+        # immediate has no width of its own, so there the prefix is the sign.
+        if (_operand_width(ops[0]) == 2
+                or ops[0].type == "imm" and insn.bytes_hex.startswith("66")):
             return [f"{{ uint16_t _pv = (uint16_t)({val}); esp -= 2; "
                     f"MEM16(esp) = _pv; }} /* push16 */"]
         return [f"PUSH32(esp, {val});"]
@@ -2773,9 +2795,15 @@ class Lifter:
         w = (_operand_width(ops[0]) or 4) * 8
         expr = (f"({dst} << _c) | ({src} >> ({w} - _c))" if m == "shld"
                 else f"({dst} >> _c) | ({src} << ({w} - _c))")
+        # CF is the last bit shifted out; OF, defined for a shift by one, is
+        # whether the sign changed. Both need the value before the write.
+        last = f"{w} - _c" if m == "shld" else "_c - 1"
+        carry = (f" _cf = (int)((_d >> ({last})) & 1u);" if self.needs_cf else "")
         return ["{ uint32_t _c = (uint32_t)(%s) & 31u; if (_c && _c < %uu) {"
-                " %s } }  /* %s */"
-                % (cnt, w, _fmt_operand_write(ops[0], expr), m),
+                " uint32_t _d = (uint32_t)(%s);%s %s"
+                " _fb = ((_d ^ (uint32_t)(%s)) >> %d) & 1u; } }  /* %s */"
+                % (cnt, w, dst, carry, _fmt_operand_write(ops[0], expr),
+                   dst, w - 1, m),
                 self._result_snapshot(ops, m)]
 
     def _lift_shld(self, insn, ops):
@@ -3104,7 +3132,16 @@ class Lifter:
         bits = (_operand_width(ops[0]) or 4) * 8
         suffix = {8: "8", 16: "16"}.get(bits, "32")
         func = ("ROL" if m == "rol" else "ROR") + suffix
-        return [_fmt_operand_write(ops[0], f"{func}({dst}, {cnt})")]
+        write = _fmt_operand_write(ops[0], f"{func}({dst}, {cnt})")
+        if not self.needs_cf:
+            return [write]
+        # CF is the bit that wrapped round, now at the other end of the
+        # result. A count of zero leaves it alone.
+        carry = f"_cf = (int)(({dst} >> {0 if m == 'rol' else bits - 1}) & 1u);"
+        if ops[1].type == "imm":
+            return [write, carry] if ops[1].imm & 31 else [write]
+        return [f"{{ uint32_t _c = (uint32_t)({cnt}) & 31u;",
+                f"  {write} if (_c) {carry} }} /* {m} */"]
 
     # ── Compare / Test (standalone) ──
 
@@ -3933,6 +3970,14 @@ class Lifter:
                 " edi += ecx * _st; }",
                 "ecx = 0; /* rep stosw */"
             ]
+        if "lods" in m:
+            # Only the last element stays in the accumulator.
+            size = 1 if "lodsb" in m else 2 if "lodsw" in m else 4
+            load = {1: "SET_LO8(eax, MEM8(esi - _st));",
+                    2: "SET_LO16(eax, MEM16(esi - _st));",
+                    4: "eax = MEM32(esi - _st);"}[size]
+            return [f"if (ecx) {{ int32_t _st = RECOMP_DF_STEP({size});"
+                    f" esi += ecx * _st; {load} ecx = 0; }} /* {m} */"]
         # CF as well as ZF. The compare is [esi] - [edi] (scas: al - [edi]),
         # so CF is the unsigned "less than" of the last pair, and MSVC's
         # std::string compare turns it into -1/+1 with `sbb eax, eax;
@@ -3941,6 +3986,8 @@ class Lifter:
         # as "greater". Max Payne's script loader then found every name it
         # looked up in its std::set of included files already there, and
         # threw MultipleInclusion on its first include.
+        #
+        # The pair itself goes into _fa/_fb for js, jl, jp and the like.
         cf = self.needs_cf
         if "cmpsb" in m:
             continue_on_equal = "repne" not in m and "repnz" not in m
@@ -3948,11 +3995,12 @@ class Lifter:
             return [
                 "{ int32_t _st = RECOMP_DF_STEP(1);",
                 "while (ecx != 0) {",
-                "    _flags = (MEM8(esi) == MEM8(edi));",
-            ] + (["    _cf = (MEM8(esi) < MEM8(edi));"] if cf else []) + [
+                "    _fa = MEM8(esi); _fb = MEM8(edi); _flags = (_fa == _fb);",
+            ] + (["    _cf = (_fa < _fb);"] if cf else []) + [
                 "    esi += _st; edi += _st; ecx--;",
                 f"    if ({stop_condition}) break;",
-                f"}} }} /* {m} */",
+                f"}} _fas = (int32_t){self._SNAP_SX[1]}(_fa);"
+                f" _fbs = (int32_t){self._SNAP_SX[1]}(_fb); }} /* {m} */",
             ]
         if "scasb" in m:
             continue_on_equal = "repne" not in m and "repnz" not in m
@@ -3960,11 +4008,12 @@ class Lifter:
             return [
                 "{ int32_t _st = RECOMP_DF_STEP(1);",
                 "while (ecx != 0) {",
-                "    _flags = (LO8(eax) == MEM8(edi));",
-            ] + (["    _cf = (LO8(eax) < MEM8(edi));"] if cf else []) + [
+                "    _fa = LO8(eax); _fb = MEM8(edi); _flags = (_fa == _fb);",
+            ] + (["    _cf = (_fa < _fb);"] if cf else []) + [
                 "    edi += _st; ecx--;",
                 f"    if ({stop_condition}) break;",
-                f"}} }} /* {m} */",
+                f"}} _fas = (int32_t){self._SNAP_SX[1]}(_fa);"
+                f" _fbs = (int32_t){self._SNAP_SX[1]}(_fb); }} /* {m} */",
             ]
         # The word and dword forms, same shape as the byte forms above. They
         # used to be a bare comment: nothing compared, esi/edi never advanced,
@@ -3980,11 +4029,12 @@ class Lifter:
             return [
                 f"{{ int32_t _st = RECOMP_DF_STEP({step});",
                 "while (ecx != 0) {",
-                f"    _flags = ({acc}(esi) == {acc}(edi));",
-            ] + ([f"    _cf = ({acc}(esi) < {acc}(edi));"] if cf else []) + [
+                f"    _fa = {acc}(esi); _fb = {acc}(edi); _flags = (_fa == _fb);",
+            ] + (["    _cf = (_fa < _fb);"] if cf else []) + [
                 "    esi += _st; edi += _st; ecx--;",
                 f"    if ({stop_condition}) break;",
-                f"}} }} /* {m} */",
+                f"}} _fas = (int32_t){self._SNAP_SX[step]}(_fa);"
+                f" _fbs = (int32_t){self._SNAP_SX[step]}(_fb); }} /* {m} */",
             ]
         if "scasw" in m or "scasd" in m:
             wide = "scasd" in m
@@ -3995,13 +4045,14 @@ class Lifter:
             return [
                 f"{{ int32_t _st = RECOMP_DF_STEP({step});",
                 "while (ecx != 0) {",
-                f"    _flags = ({value} == {acc}(edi));",
-            ] + ([f"    _cf = ({value} < {acc}(edi));"] if cf else []) + [
+                f"    _fa = {value}; _fb = {acc}(edi); _flags = (_fa == _fb);",
+            ] + (["    _cf = (_fa < _fb);"] if cf else []) + [
                 "    edi += _st; ecx--;",
                 f"    if ({stop_condition}) break;",
-                f"}} }} /* {m} */",
+                f"}} _fas = (int32_t){self._SNAP_SX[step]}(_fa);"
+                f" _fbs = (int32_t){self._SNAP_SX[step]}(_fb); }} /* {m} */",
             ]
-        return [f"/* {m} */"]
+        return self._unimplemented(insn, m)  # rep ins/outs
 
     def _lift_string_op(self, insn, m):
         # Unprefixed forms; direction still comes from EFLAGS.DF.
@@ -4051,9 +4102,11 @@ class Lifter:
         "paddusb": "MMX_PADDUSB", "psubusb": "MMX_PSUBUSB",
         "paddusw": "MMX_PADDUSW", "psubusw": "MMX_PSUBUSW",
         "pmullw": "MMX_PMULLW", "pmulhw": "MMX_PMULHW",
+        "pmulhuw": "MMX_PMULHUW",
         "pmaddwd": "MMX_PMADDWD",
         "pavgb": "MMX_PAVGB", "pavgw": "MMX_PAVGW",
         "pminsw": "MMX_PMINSW", "pmaxsw": "MMX_PMAXSW",
+        "pminub": "MMX_PMINUB", "pmaxub": "MMX_PMAXUB",
         "pcmpeqb": "MMX_PCMPEQB", "pcmpeqw": "MMX_PCMPEQW",
         "pcmpeqd": "MMX_PCMPEQD",
         "pcmpgtb": "MMX_PCMPGTB", "pcmpgtw": "MMX_PCMPGTW",
@@ -4448,8 +4501,10 @@ class Lifter:
                     if m.endswith("sd") and _is_xmm(op):
                         return f"{op.reg}.d[0]"
                     return _sse_read(op)
+                # CF is "below or unordered", which C spells !(a >= b).
+                carry = " _cf = !(_fca >= _fcb);" if self.needs_cf else ""
                 return [f"_fca = {compare_read(ops[0])}; _fcb = {compare_read(ops[1])};"
-                        f" /* {m} */"]
+                        f"{carry} /* {m} */"]
 
         # ── Bitwise ──
         # Done on the integer lanes: these carry sign-mask and select idioms
@@ -5119,6 +5174,19 @@ def lift_basic_block(lifter, bb, flag_state=None):
                 i += 1
                 continue
 
+        # pushfd stores the arithmetic flags too. Those the tracked setter can
+        # answer are folded in; the rest read as clear, as all of them did.
+        if curr.mnemonic == "pushfd" and last_flag_setter:
+            bits = ""
+            for jcc, bit in (("jb", 0x001), ("jp", 0x004), ("je", 0x040),
+                             ("js", 0x080), ("jo", 0x800)):
+                r = _make_condition(jcc, last_flag_setter, last_flag_ops)
+                if r and ("_cf" not in r[0] or lifter.needs_cf):
+                    bits += f" | (({r[0]}) ? 0x{bit:X}u : 0u)"
+            stmts.append(f"PUSH32(esp, recomp_eflags_push(){bits}); /* pushfd */")
+            i += 1
+            continue
+
         if (curr.mnemonic in ("cmove", "cmovne", "cmovb", "cmovae",
                               "cmovbe", "cmova", "cmovl", "cmovge",
                               "cmovle", "cmovg", "cmovs", "cmovns", "cmovp", "cmovnp", "cmovpe", "cmovpo",
@@ -5201,6 +5269,10 @@ def lift_basic_block(lifter, bb, flag_state=None):
         # used to sit in _FLAGS_UNDEFINED and cleared tracking, and
         # "lock cmpxchg" matched no list at all and so left the *previous*
         # instruction's flags standing as if they were its own.
+        #
+        # xadd's flags are an add's and cmpxchg's a cmp's, and each lift leaves
+        # exactly the snapshot those do. For cmpxchg the source goes first: it
+        # is the operand that always knows the width.
         flag_mnem = (curr.mnemonic[5:] if curr.mnemonic.startswith("lock ")
                      else curr.mnemonic)
         if (flag_mnem in _BARE_STRING_COMPARES
@@ -5210,6 +5282,23 @@ def lift_basic_block(lifter, bb, flag_state=None):
             # _EFLAGS_PRESERVE and has to be caught before that test.
             last_flag_setter = flag_mnem
             last_flag_ops = list(curr.operands)
+        elif flag_mnem == "xadd":
+            last_flag_setter, last_flag_ops = "add", list(curr.operands)
+        elif flag_mnem == "cmpxchg":
+            last_flag_setter, last_flag_ops = "cmp", list(curr.operands)[::-1]
+        elif flag_mnem in CF_ONLY or flag_mnem in CF_ONLY_ROTATES:
+            count = curr.operands[1] if len(curr.operands) > 1 else None
+            if (flag_mnem in CF_ONLY_ROTATES and count is not None
+                    and count.type == "imm" and not count.imm & 31):
+                pass  # a rotate by zero writes no flag at all
+            else:
+                older = [last_flag_setter, last_flag_ops]
+                of_lost = flag_mnem in CF_ONLY_ROTATES
+                if last_flag_setter in ("__cf", "__cf_of"):
+                    older = last_flag_ops
+                    of_lost = of_lost or last_flag_setter == "__cf_of"
+                last_flag_setter = "__cf_of" if of_lost else "__cf"
+                last_flag_ops = older
         elif flag_mnem in _SSE_CMP_NAMED:
             pass  # SSE compares write a mask, not EFLAGS
         elif flag_mnem in FLAG_SETTERS:
@@ -5223,7 +5312,8 @@ def lift_basic_block(lifter, bb, flag_state=None):
             # Additional flag-setting instructions
             last_flag_setter, last_flag_ops = normalise_zero_test(
                 flag_mnem, list(curr.operands))
-        elif curr.mnemonic in _EFLAGS_PRESERVE:
+        elif (flag_mnem in _EFLAGS_PRESERVE
+                or flag_mnem.startswith("prefetch")):
             pass  # These don't affect EFLAGS
         elif curr.mnemonic in ("fcompi", "fcomip", "fucomi", "fucompi",
                                 "fucomip", "fcomi"):
