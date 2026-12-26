@@ -120,7 +120,7 @@ static void check_mip_bias(void)
 {
     static const struct { float bias, want; } cases[] = {
         {0.0f, 0.0f}, {-1.5f, -1.5f}, {0.75f, 0.75f}, {0.0f, 0.0f},
-        {20.0f, D3D11_MIP_LOD_BIAS_MAX}, {-20.0f, D3D11_MIP_LOD_BIAS_MIN},
+        {20.0f, 15.99f}, {-20.0f, -16.0f},
     };
     unsigned i;
     tss_on = 1;

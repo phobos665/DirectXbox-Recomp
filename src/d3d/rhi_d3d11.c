@@ -1096,12 +1096,13 @@ static RhiSampler *d_sampler_create(const RhiSamplerDesc *d)
     sd.AddressV = (D3D11_TEXTURE_ADDRESS_MODE)d->address_v;
     sd.AddressW = (D3D11_TEXTURE_ADDRESS_MODE)d->address_w;
     /* Out of this range CreateSamplerState fails, and the stage would keep
-     * the sampler of the draw before. */
+     * the sampler of the draw before. D3D11_MIP_LOD_BIAS_MIN and _MAX, which
+     * MinGW's d3d11.h does not define. */
     sd.MipLODBias = d->mip_lod_bias;
-    if (sd.MipLODBias > D3D11_MIP_LOD_BIAS_MAX)
-        sd.MipLODBias = D3D11_MIP_LOD_BIAS_MAX;
-    if (sd.MipLODBias < D3D11_MIP_LOD_BIAS_MIN)
-        sd.MipLODBias = D3D11_MIP_LOD_BIAS_MIN;
+    if (sd.MipLODBias > 15.99f)
+        sd.MipLODBias = 15.99f;
+    if (sd.MipLODBias < -16.0f)
+        sd.MipLODBias = -16.0f;
     sd.MaxAnisotropy = d->max_anisotropy;
     sd.ComparisonFunc = (D3D11_COMPARISON_FUNC)d->compare;
     memcpy(sd.BorderColor, d->border, sizeof sd.BorderColor);
