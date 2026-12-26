@@ -37,7 +37,7 @@ _PRELUDE = '''#include <stdint.h>
 #include <stdio.h>
 static uint32_t eax, edx, ecx;
 /* The result snapshot the lifter publishes for a following jcc. */
-static uint32_t _fa; static int32_t _fas;
+static uint32_t _fa, _fb; static int32_t _fas;
 #define LO8(v) ((uint8_t)(v))
 '''
 
