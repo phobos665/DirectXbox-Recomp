@@ -7,12 +7,14 @@
 static ID3D11Device *device;
 static ID3D11DeviceContext *context;
 static DWORD rs[256];
+static DWORD tss[32];
+static int tss_on;
 static int failures;
 
 ID3D11Device *d3d8_GetD3D11Device(void) { return device; }
 ID3D11DeviceContext *d3d8_GetD3D11Context(void) { return context; }
 const DWORD *d3d8_GetRenderStates(void) { return rs; }
-const DWORD *d3d8_GetTSS(DWORD stage) { (void)stage; return NULL; }
+const DWORD *d3d8_GetTSS(DWORD stage) { return tss_on && stage == 0 ? tss : NULL; }
 /* No scissor: these tests set render states, not the Xbox's SetScissors. */
 BOOL d3d8_GetScissor(RhiRect *out) { (void)out; return FALSE; }
 /* No device depth: nothing here copies it, so a W-buffered draw is not kept. */
@@ -74,6 +76,67 @@ static void check_blend_factors(void)
             ID3D11BlendState_Release(state);
         }
     }
+}
+
+/* The polygon offset: applied to solid fills while it is on, and gone when it
+ * is turned off with nothing else changed. */
+static void check_depth_bias(void)
+{
+    static const struct { DWORD on, fill; float slope, bias; float want_slope; INT want_bias; } cases[] = {
+        {1, D3DFILL_SOLID,     -0.2f, -15.0f, -0.2f, -15},
+        {1, D3DFILL_SOLID,     -0.2f, -30.0f, -0.2f, -30},
+        {0, D3DFILL_SOLID,     -0.2f, -30.0f,  0.0f,   0},
+        {1, D3DFILL_SOLID,      0.0f,  -0.5f,  0.0f,  -1},
+        {1, D3DFILL_WIREFRAME, -0.2f, -15.0f,  0.0f,   0},
+    };
+    unsigned i;
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        ID3D11RasterizerState *state = NULL;
+        D3D11_RASTERIZER_DESC desc;
+        rs[D3DRS_SOLIDOFFSETENABLE] = cases[i].on;
+        rs[D3DRS_FILLMODE] = cases[i].fill;
+        memcpy(&rs[D3DRS_SLOPESCALEDEPTHBIAS], &cases[i].slope, 4);
+        memcpy(&rs[D3DRS_DEPTHBIAS], &cases[i].bias, 4);
+        d3d8_states_apply();
+        ID3D11DeviceContext_RSGetState(context, &state);
+        CHECK("rasterizer state bound", state != NULL);
+        if (!state) continue;
+        ID3D11RasterizerState_GetDesc(state, &desc);
+        if (desc.DepthBias != cases[i].want_bias ||
+            desc.SlopeScaledDepthBias != cases[i].want_slope) {
+            printf("FAIL: polygon offset case %u: bias %d slope %g\n", i, desc.DepthBias,
+                   desc.SlopeScaledDepthBias);
+            failures++;
+        }
+        ID3D11RasterizerState_Release(state);
+    }
+    rs[D3DRS_SOLIDOFFSETENABLE] = 0;
+    rs[D3DRS_FILLMODE] = D3DFILL_SOLID;
+}
+
+/* A stage's mip bias reaches its sampler, and a changed one gets another. */
+static void check_mip_bias(void)
+{
+    static const float cases[] = { 0.0f, -1.5f, 0.75f, 0.0f };
+    unsigned i;
+    tss_on = 1;
+    tss[D3DTSS_MAGFILTER] = tss[D3DTSS_MINFILTER] = tss[D3DTSS_MIPFILTER] = D3DTEXF_LINEAR;
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        ID3D11SamplerState *state = NULL;
+        D3D11_SAMPLER_DESC desc;
+        memcpy(&tss[D3DTSS_MIPMAPLODBIAS], &cases[i], 4);
+        d3d8_states_apply_sampler(0);
+        ID3D11DeviceContext_PSGetSamplers(context, 0, 1, &state);
+        CHECK("sampler bound", state != NULL);
+        if (!state) continue;
+        ID3D11SamplerState_GetDesc(state, &desc);
+        if (desc.MipLODBias != cases[i]) {
+            printf("FAIL: mip bias case %u: %g\n", i, desc.MipLODBias);
+            failures++;
+        }
+        ID3D11SamplerState_Release(state);
+    }
+    tss_on = 0;
 }
 
 int main(void)
@@ -157,6 +220,8 @@ int main(void)
     desc = apply();
     CHECK("cache recreates after shutdown", desc.StencilWriteMask == 0x5A);
     check_blend_factors();
+    check_depth_bias();
+    check_mip_bias();
     d3d8_states_shutdown();
     ID3D11DeviceContext_ClearState(context);
     ID3D11DeviceContext_Release(context);
