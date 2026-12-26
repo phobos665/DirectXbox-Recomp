@@ -8,7 +8,12 @@
  * and Marvel vs. Capcom 2 stopped for good as its audio device opened.
  *
  * The host's own suspend count tells the two apart: 0 when the thread was
- * asked to park, 1 or more when it was stopped where it stood. */
+ * asked to park, 1 or more when it was stopped where it stood.
+ *
+ * And a thread waiting for the lock moves up when its priority is raised.
+ * CRI's library raises its file server and spins until it answers; the server
+ * was still counted at the priority it had when it began to wait, so BLiNX
+ * stood still for the starvation valve's 500 ms at the start of a movie. */
 #include "kernel.h"
 #include "xbox_memory_layout.h"
 #include <stdio.h>
@@ -18,6 +23,8 @@
 typedef void (*recomp_func_t)(void);
 recomp_func_t recomp_lookup(uint32_t xbox_va) { (void)xbox_va; return NULL; }
 recomp_func_t recomp_lookup_manual(uint32_t xbox_va) { (void)xbox_va; return NULL; }
+
+void recomp_guest_backedge_yield(void);     /* recomp_types.h, at every loop header */
 
 static int failures;
 #define CHECK(c, ...) do { if (!(c)) { failures++; \
@@ -41,6 +48,43 @@ static DWORD WINAPI worker(LPVOID unused)
     return 0;
 }
 
+static DWORD WINAPI answerer(LPVOID unused)
+{
+    (void)unused;
+    xbox_GuestLockEnter();
+    InterlockedIncrement(&turns);
+    xbox_GuestThreadExiting();
+    xbox_GuestLockLeave();
+    return 0;
+}
+
+/* How long a thread already waiting at -2 takes to run once it is raised to
+ * 15 by a thread at 0 that then spins, as lifted code does. */
+static DWORD raised_waiter_ms(void)
+{
+    DWORD tid = 0, prev, t0, took;
+    LONG at = turns;
+    int held;
+    HANDLE th = CreateThread(NULL, 0, answerer, NULL, CREATE_SUSPENDED, &tid);
+    CHECK(th != NULL, "no thread");
+    xbox_GuestThreadCreated(th);
+    xbox_GuestLockNotePriority(tid, -2);
+    xbox_GuestThreadResume(th, &prev);
+    Sleep(50);                          /* holding the lock: it waits */
+    CHECK(turns == at, "a thread ran without the lock");
+    xbox_GuestLockNewQuantum();
+    t0 = GetTickCount();
+    xbox_GuestLockNotePriority(tid, 15);
+    while (turns == at && GetTickCount() - t0 < 5000)
+        recomp_guest_backedge_yield();
+    took = GetTickCount() - t0;
+    held = xbox_GuestLockDrop();
+    WaitForSingleObject(th, 10000);
+    xbox_GuestLockRestore(held);
+    CloseHandle(th);
+    return took;
+}
+
 /* From guest context, let the other guest threads run for a while. */
 static void let_run(DWORD ms)
 {
@@ -52,6 +96,7 @@ static void let_run(DWORD ms)
 int main(void)
 {
     int i;
+    DWORD best = 5000;
 #ifdef _WIN32
     _putenv("RECOMP_GUEST_LOCK=1");
 #else
@@ -107,7 +152,18 @@ int main(void)
         quit = 0;
         CloseHandle(th);
     }
-    printf("guest_thread_suspend: %d threads, %d failure(s)\n", i, failures);
+
+    /* The best of five: a busy machine can delay one, but not hide the valve,
+     * which every one of them waited for. */
+    for (i = 0; i < 5; i++) {
+        DWORD ms = raised_waiter_ms();
+        if (ms < best)
+            best = ms;
+    }
+    CHECK(best < 250, "a waiting thread raised to 15 got its turn after %lu ms",
+          (unsigned long)best);
+    printf("raised waiter: %lu ms\n", (unsigned long)best);
+    printf("guest_thread_suspend: %d failure(s)\n", failures);
     fflush(stdout);
     return failures != 0;
 }
