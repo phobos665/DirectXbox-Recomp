@@ -32,6 +32,10 @@ and game folders are never touched. Launcher settings a player tuned
 (%APPDATA%/xboxrecomp/titles/*.conf) are pinned back to defaults through the
 environment, which wins over the file.
 
+Those save folders are disk images, about 90% of what a pass writes, so once
+the report is written they are deleted, except those of a title that crashed,
+drew nothing or came out worse. --keep-saves keeps them all.
+
 Nothing runs while a title is already running: that is someone playing.
 
 Off Windows (macOS, Linux) the same pass works with three differences: the
@@ -345,6 +349,7 @@ def run_once(side, wt, t, mode, seconds, out_root, run_lock=None):
         if (out_dir / f"{name}.err").is_file() else ""
     live = [float(f) for _t, f, n in FPS_RE.findall(text) if int(n) > 0]
     s["fps"] = round(sum(live) / len(live), 1) if live else None
+    s["save_dir"] = str(save)
     s["saves_isolated"] = "[PATH] saves in" in text and str(save) in text
     s["unresolved"] = sorted(set(re.findall(
         r"\[ICALL\] (?:unknown|unresolved (?:call |jump )?) ?target (0x[0-9A-Fa-f]+)", text)))[:5]
@@ -399,6 +404,39 @@ def worse_reasons(b, c):
     if audio_worse(b.get("audio"), c.get("audio")):
         why.append("audio")
     return why
+
+
+def saves_worth_keeping(res):
+    """Whether a title's saves may help find what went wrong: any of its runs
+    crashed, drew nothing or did not use its own save folder, or the change is
+    worse than the base. All of the title's runs are kept or none, so that the
+    sides can be compared."""
+    if any(s["crashed"] or not s["swaps"] or not s["saves_isolated"]
+           for s in res.values()):
+        return True
+    return any(worse_reasons(res[("base", mode)], res[("change", mode)])
+               for mode in ("driven", "idle"))
+
+
+def delete_saves(results, out_root, keep):
+    """Delete the save folders this pass made, except those of the titles in
+    `keep`. Returns the folders that could not be deleted."""
+    saves = (out_root / "saves").resolve()
+    left = []
+    for name, res in results.items():
+        if name in keep:
+            continue
+        for s in res.values():
+            d = Path(s["save_dir"]).resolve()
+            if d.parent != saves:            # never anything but this pass's own
+                left.append(str(d))
+                continue
+            shutil.rmtree(d, ignore_errors=True)
+            if d.exists():
+                left.append(str(d))
+    if saves.is_dir() and not any(saves.iterdir()):
+        saves.rmdir()
+    return left
 
 
 def run_title_chain(t, sides, seconds, out_root, run_lock=None):
@@ -468,6 +506,9 @@ def main():
     ap.add_argument("--build-prefix", default="",
                     help="a command each configure and build runs under, e.g. "
                          "'nice' or a build-slot script; split like a shell")
+    ap.add_argument("--keep-saves", action="store_true",
+                    help="keep every run's save folder (default: only those of a title "
+                         "that crashed, drew nothing or came out worse)")
     ap.add_argument("--run-lock", metavar="DIR",
                     help="a lock directory each run holds (mkdir), so only one "
                          "game runs at a time on this machine")
@@ -611,12 +652,17 @@ def main():
                   ". The base does not draw either, so this pass says nothing about them."]
     if unbuilt:
         lines += ["", "**Not compared, not built:** " + not_built]
+    keep = {n for n, res in results.items() if args.keep_saves or saves_worth_keeping(res)}
+    if keep:
+        lines += ["", f"Saves kept in {out_root / 'saves'}: " + ", ".join(sorted(keep))]
     report = "\n".join(lines)
     (out_root / "report.md").write_text(report, encoding="utf-8")
     (out_root / "results.json").write_text(json.dumps(
         {n: {f"{k[0]}-{k[1]}": v for k, v in r.items()} for n, r in results.items()},
         indent=1, default=str), encoding="utf-8")
     print(report)
+    for d in delete_saves(results, out_root, keep):
+        log(f"WARNING could not delete the test saves in {d}")
     # A pass that could not compare everything it was asked to has not passed.
     if worse or blind or unbuilt:
         sys.exit(1)
