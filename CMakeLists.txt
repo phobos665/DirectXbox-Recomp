@@ -223,6 +223,9 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     add_subdirectory(tests/guest_thread_suspend) # a new thread is parked, not stopped in its start-up
     add_subdirectory(tests/audio_dsp)           # portable: speaker fold-down, I3DL2 reverb
     add_subdirectory(tests/input_mouse)         # portable: mouse: bindings and mouse look
+    if(WIN32)
+        add_subdirectory(tests/audio_output_xaudio2) # muted; skips with no device
+    endif()
     if(NOT WIN32)
         add_subdirectory(tests/host_window)     # needs a display; run by hand
         add_subdirectory(tests/audio_output)    # muted; skips with no device
