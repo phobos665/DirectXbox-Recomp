@@ -45,6 +45,7 @@ from pathlib import Path
 
 from tools.disasm.engine import DisasmEngine
 from tools.disasm.loader import DATA_SECTION_NAMES, load_image
+from tools.logtext import read_log
 
 # Each pattern must have exactly one group: the hex address.
 LOG_PATTERNS = [
@@ -154,7 +155,7 @@ def main(argv=None):
 
     args.seeds.parent.mkdir(parents=True, exist_ok=True)
 
-    candidates = scan_log(args.log.read_text(errors="replace"))
+    candidates = scan_log(read_log(args.log))
     if not candidates:
         print("No seedable addresses in the log.")
         return 0

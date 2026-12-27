@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 
 static int failures;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", \
@@ -251,6 +252,33 @@ static void test_stack_sizes(void)
     }
 }
 
+/* An ended thread gives its 8 MB of stack back. 2000 of them hold 16 GB if
+ * none does, so CreateThread fails here once the process may map no more than
+ * 4 GB. (macOS does not enforce that limit; there this only runs them.) */
+static DWORD WINAPI ends_at_once(LPVOID p) { (void)p; return 0; }
+
+static void test_many_threads(void)
+{
+    struct rlimit was, now;
+    int i;
+
+    CHECK(getrlimit(RLIMIT_AS, &was) == 0);
+    now = was;
+    now.rlim_cur = (rlim_t)4 << 30;
+    setrlimit(RLIMIT_AS, &now);
+    for (i = 0; i < 2000; i++) {
+        HANDLE h = CreateThread(NULL, 0, ends_at_once, NULL, 0, NULL);
+        if (!h)
+            break;
+        WaitForSingleObject(h, 5000);
+        CloseHandle(h);
+    }
+    setrlimit(RLIMIT_AS, &was);
+    if (i != 2000)
+        fprintf(stderr, "CreateThread failed after %d threads\n", i);
+    CHECK(i == 2000);
+}
+
 int main(void)
 {
     HANDLE h;
@@ -258,6 +286,7 @@ int main(void)
     test_fibers();
     test_suspend();
     test_stack_sizes();
+    test_many_threads();
     h = CreateThread(NULL, 0, fiber_thread, NULL, 0, NULL);
     CHECK(WaitForSingleObject(h, 2000) == WAIT_OBJECT_0);
     CloseHandle(h);
