@@ -298,6 +298,10 @@ int  xbox_GuestLockQueryPriority(DWORD tid, int32_t *prio);
  * lock. 1 if handled (prev = the previous suspend count), 0 to fall back to
  * SuspendThread/ResumeThread (lock off, not a running guest thread, or the
  * caller itself). */
+/* Called by the creator, before the new thread is first resumed. */
+void xbox_GuestThreadCreated(HANDLE thread);
+/* Called by a guest thread as it ends. */
+void xbox_GuestThreadExiting(void);
 int  xbox_GuestThreadSuspend(HANDLE thread, DWORD *prev);
 int  xbox_GuestThreadResume(HANDLE thread, DWORD *prev);
 int  xbox_GuestLockOn(void);

@@ -38,15 +38,17 @@ class AtomicLiftTest(unittest.TestCase):
         generated = _lift("cmpxchg", "edx")
         self.assertIn("RECOMP_ATOMIC_CAS32", generated)
         # eax is only replaced when the comparand did not match.
-        self.assertIn("if (_old != _cmp) eax = _old;", generated)
+        self.assertIn("if (_old != _cmp) { eax = _old; }", generated)
         self.assertNotIn("TODO", generated)
 
     def test_cmpxchg_snapshots_the_flags_before_touching_eax(self):
         # The ZF a following jz reads must come from the compare cmpxchg did,
         # not from eax after it may have been overwritten.
         generated = _lift("cmpxchg", "edx")
-        cmp_at = generated.index("_fa = _old; _fb = _cmp;")
-        eax_at = generated.index("if (_old != _cmp) eax = _old;")
+        # It compares eax with memory, in that order: the reverse would swap
+        # the answers of ja and jb.
+        cmp_at = generated.index("_fa = _cmp; _fb = _old;")
+        eax_at = generated.index("if (_old != _cmp) { eax = _old; }")
         self.assertLess(cmp_at, eax_at)
 
     def test_lock_prefixed_forms_lift_the_same_way(self):

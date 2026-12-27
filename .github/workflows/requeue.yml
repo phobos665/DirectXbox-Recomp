@@ -1,0 +1,30 @@
+# Re-run the CI jobs that never got a machine (scripts/ci_requeue.py says
+# why). A schedule and not workflow_run: events caused by the workflow token
+# start no further workflows, so a second wait would not be noticed.
+name: Requeue
+
+on:
+  schedule:
+    - cron: "7,27,47 * * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: requeue
+
+jobs:
+  requeue:
+    name: Re-run jobs that never got a machine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Re-run
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci_requeue.py "$GITHUB_REPOSITORY"

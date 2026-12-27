@@ -233,7 +233,7 @@ These counts are `[TRACE swap]` lines from `RECOMP_HLE_D3D8_TRACE_SWAPS=0-1`;
 
 With the guest lock on (`RECOMP_GUEST_LOCK`; the default on arm64, and on every
 host for a title that says `recomp_title_threads(ONE_AT_A_TIME)` in its
-CMakeLists, as Jet Set Radio Future does), one guest
+CMakeLists, as Jet Set Radio Future, BLiNX and Marvel vs. Capcom 2 do), one guest
 thread runs lifted code at a time, as on the console's one CPU. Which one is
 the console's rule, and titles depend on it.
 
@@ -257,6 +257,15 @@ rule that bit twice. The rest:
 - When the lock comes free, it goes to the highest-priority waiter, not to
   whichever wakes first (`guest_outranked`). A resumed thread counts as waiting
   from the moment the resume makes it runnable, not from when it wakes.
+- A waiter whose priority changes moves to its new place at once
+  (`guest_rerank`), and one raised above the caller preempts it at that call's
+  return. CRI raises its file server from -2 to 15 and spins until it answers;
+  while a waiter kept the priority it began to wait with, each such spin lasted
+  until the 500 ms valve.
+- A suspended thread parks at a safe point; the host never stops it where it
+  stands. That holds from its first instruction, because its creator makes its
+  record (`xbox_GuestThreadCreated`). CRI resumes and suspends a new thread at
+  once, and stopping it in its start-up could leave the loader lock held.
 - Interrupts (the vblank ISR and DPCs, which run on host threads) outrank every
   guest thread and get in wherever a guest thread lets go, a non-blocking
   kernel call included.

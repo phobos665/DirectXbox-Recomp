@@ -112,12 +112,17 @@ bool meter_on;
    before the master's volume, and a muted run (RECOMP_MUTE) can still be
    measured. */
 IXAudio2SubmixVoice *meter_mix;
-/* The I3DL2 room (recomp_audio_output_set_reverb): one mono-in submix with
+/* The I3DL2 room (recomp_audio_output_set_reverb): one stereo-in submix with
    XAudio2's reverb, which takes I3DL2 parameters as the console's does.
    Silent (volume 0) until a title describes a room. */
 IXAudio2SubmixVoice *reverb_voice;
 int centre_fold_all;                 /* RECOMP_AUDIO_CENTRE_FOLD=1, read at start-up */
-uint32_t reverb_inputs;             /* 1, or 2 where the reverb would not take mono */
+/* Two channels in, always. The reverb takes mono in only with mono or 5.1 out
+   (xaudio2fx.h), and accepts mono in with stereo out without a word: fed
+   nothing but silence it then puts out garbage, up to 1e30 times full scale,
+   which the limiter turns into noise at full volume. Whether it does depends on
+   what the memory held; Jet Set Radio Future's start-up was where it was heard. */
+constexpr uint32_t reverb_inputs = 2;
 Submix submixes[kSubmixCount];
 /* The APU path's stream (recomp_audio_output_mix_*): one float source voice
    of RECOMP_MIX_CHANNELS, the six speakers folded onto the mix by
@@ -348,7 +353,7 @@ void applyLevels(IXAudio2Voice *v, uint32_t channels, const RecompAudioMix &mix,
         float send[2 * 2] = {};
         for (uint32_t c = 0; c < channels && c < 2; ++c)
             for (uint32_t i = 0; i < reverb_inputs; ++i)
-                if (reverb_inputs == 1 || i == c || channels == 1)
+                if (i == c || channels == 1)
                     send[i * channels + c] = mix.reverb[c];
         v->SetOutputMatrix(reverb_voice, channels, reverb_inputs, send);
     }
@@ -564,23 +569,23 @@ extern "C" void recomp_audio_output_initialize(void)
             XAUDIO2_VOICE_DETAILS details{};
             master->GetVoiceDetails(&details);
             const uint32_t outs = master_channels == 6 ? 6u : 2u;
-            for (uint32_t ins = 1; ins <= 2 && !reverb_voice; ++ins) {
-                IUnknown *apo = nullptr;
-                if (FAILED(XAudio2CreateReverb(&apo, 0))) break;
+            IUnknown *apo = nullptr;
+            /* The rates the reverb is documented for; it does not refuse others. */
+            if (details.InputSampleRate >= XAUDIO2FX_REVERB_MIN_FRAMERATE &&
+                details.InputSampleRate <= XAUDIO2FX_REVERB_MAX_FRAMERATE &&
+                SUCCEEDED(XAudio2CreateReverb(&apo, 0))) {
                 XAUDIO2_EFFECT_DESCRIPTOR effect{apo, TRUE, outs};
                 XAUDIO2_EFFECT_CHAIN chain{1, &effect};
                 XAUDIO2_SEND_DESCRIPTOR d{0, dryTarget()};
                 XAUDIO2_VOICE_SENDS sends{1, &d};
-                if (SUCCEEDED(engine->CreateSubmixVoice(&reverb_voice, ins,
+                if (FAILED(engine->CreateSubmixVoice(&reverb_voice, reverb_inputs,
                         details.InputSampleRate, 0, 1, &sends, &chain)))
-                    reverb_inputs = ins;
-                else
                     reverb_voice = nullptr;
                 apo->Release();
             }
             if (reverb_voice) reverb_voice->SetVolume(0.0f);
             std::fprintf(stderr, "[audio-output] reverb: %s\n",
-                         reverb_voice ? (reverb_inputs == 1 ? "ready (mono send)" : "ready (stereo send)")
+                         reverb_voice ? "ready"
                                       : "could not be made; voices play dry");
         }
     }

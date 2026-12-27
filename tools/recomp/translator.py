@@ -53,6 +53,12 @@ _SSE_COMPARES = frozenset({"comiss", "ucomiss", "comisd", "ucomisd"})
 _FPU_COMPARES = frozenset({"fcomi", "fcomip", "fcompi", "fucomi", "fucomip", "fucompi"})
 
 
+def _bare(insn):
+    """The mnemonic without its lock prefix, which changes no flag."""
+    m = insn.mnemonic
+    return m[5:] if m.startswith("lock ") else m
+
+
 def _merge_flag_states(states):
     """Merge comparable snapshots without requiring identical source operands.
 
@@ -1231,7 +1237,7 @@ class FunctionTranslator:
         from .lifter import FCMOV_CC
         for insn in instructions:
             m = insn.mnemonic
-            if m == "sahf":
+            if m in ("sahf", "lahf", "pushfd"):
                 return True
             cc = None
             if m.startswith("j") and len(m) > 1:
@@ -1249,15 +1255,20 @@ class FunctionTranslator:
     @staticmethod
     def _function_needs_cf(instructions):
         """True when something in the function reads CF."""
-        from .lifter import (FLAG_SETTERS, CF_TRACKED, BT_MODIFY, FCMOV_CC,
+        from .lifter import (FLAG_SETTERS, CF_TRACKED, CF_ONLY,
+                             CF_ONLY_ROTATES, FCMOV_CC,
                              _EFLAGS_SETTERS, _FLAGS_UNDEFINED,
                              _BARE_STRING_COMPARES, _has_xmm_operand)
 
         last_setter = None
+        carry_only = carry_read = False
         for insn in instructions:
             m = insn.mnemonic
+            if m.startswith("lock "):
+                m = m[5:]
             if m in ("adc", "sbb", "stc", "clc", "cmc", "rcl", "rcr"):
                 return True
+            carry_only |= m in CF_ONLY or m in CF_ONLY_ROTATES
             cc = None
             if m.startswith("j") and len(m) > 1:
                 cc = m[1:]
@@ -1267,12 +1278,16 @@ class FunctionTranslator:
                 cc = m[4:]
             elif m in FCMOV_CC:
                 cc = FCMOV_CC[m]
-            # lahf copies CF into AH bit 0, so it is a carry reader wherever a
+            # lahf and pushfd copy CF out, so each is a carry reader wherever a
             # jb would be one.
-            if ((cc in FunctionTranslator._CARRY_CC or m == "lahf")
-                    and (last_setter in CF_TRACKED
-                         or last_setter in ("inc", "dec", "rep-cmps")
-                         or last_setter in BT_MODIFY)):
+            reads = cc in FunctionTranslator._CARRY_CC or m in ("lahf", "pushfd")
+            carry_read |= reads
+            # A bit test's or a rotate's carry exists nowhere but in _cf, and
+            # it survives the setters' order here (a join, a compare between).
+            if carry_only and carry_read:
+                return True
+            if reads and (last_setter in CF_TRACKED
+                          or last_setter in ("inc", "dec", "rep-cmps")):
                 return True
             if cc in FunctionTranslator._OF_CC and last_setter in ("shl", "sal"):
                 return True
@@ -1285,6 +1300,8 @@ class FunctionTranslator:
                 # A bare cmpsd is the rep form run once and sets CF the same
                 # way. Without this a `cmpsd; jb` used an undeclared _cf.
                 last_setter = "rep-cmps"
+            elif m in ("xadd", "cmpxchg"):
+                last_setter = "add" if m == "xadd" else "cmp"
             elif m in FLAG_SETTERS or m in _EFLAGS_SETTERS:
                 last_setter = m
             elif m in _FLAGS_UNDEFINED:
@@ -1399,7 +1416,10 @@ class FunctionTranslator:
         saved = {k: list(v) for k, v in self.lifter.unimplemented.items()}
         self._edge_needs_cf = False
         code = self._translate_function_once(func_addr, func_info)
-        if self._edge_needs_cf:
+        # The same goes for a carry that reaches its reader along a jump ("add
+        # eax, ecx; jmp L; ... L: jb"). The text settles both.
+        if self._edge_needs_cf or (code and "int _cf = 0;" not in code
+                                   and re.search(r"\b_cf\b", code)):
             self.lifter.unimplemented.clear()
             self.lifter.unimplemented.update(saved)
             self._edge_needs_cf = False
@@ -1796,13 +1816,15 @@ class FunctionTranslator:
         # mul and imul leave "the product did not fit" (CF = OF) in _fa.
         # xadd snapshots its sum into _fa/_fas for the jcc that follows it
         # (lifter.py, the atomic arm), so it needs them declared too.
-        if any(insn.mnemonic in ("cmp", "test", "bsf", "bsr", "cmpxchg",
-                                 "lock cmpxchg", "xadd", "lock xadd",
+        # A string compare leaves the last pair it looked at.
+        if any(_bare(insn) in ("cmp", "test", "bsf", "bsr", "cmpxchg",
+                                 "cmpxchg8b", "xadd",
                                  "inc", "dec", "sahf",
                                  "mul", "imul",
                                  "fcomi", "fcomip", "fcompi", "fucomi",
                                  "fucomip", "fucompi")
-               or insn.mnemonic in _RESULT_SNAPSHOT_SETTERS
+               or _bare(insn) in _RESULT_SNAPSHOT_SETTERS
+               or "cmps" in insn.mnemonic or "scas" in insn.mnemonic
                for insn in instructions):
             lines.append("    uint32_t _fa = 0, _fb = 0;")
             lines.append("    int32_t _fas = 0, _fbs = 0;")

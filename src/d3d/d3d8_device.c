@@ -2548,12 +2548,8 @@ static void apply_host_viewport(void)
     hv.height    = (FLOAT)vp->Height * sy;
     hv.min_depth = vp->MinZ;
     hv.max_depth = vp->MaxZ;
-    if (g_point_depth_offset != 0.0f) {
-        hv.min_depth += g_point_depth_offset;
-        hv.max_depth += g_point_depth_offset;
-        if (hv.min_depth < 0.0f) hv.min_depth = 0.0f;
-        if (hv.max_depth > 1.0f) hv.max_depth = 1.0f;
-    }
+    if (g_point_depth_offset != 0.0f)
+        d3d8_offset_depth_range(g_point_depth_offset, &hv.min_depth, &hv.max_depth);
 
     /* In widescreen the whole scene is stretched horizontally at present,
      * which is right for geometry that went through a widened projection

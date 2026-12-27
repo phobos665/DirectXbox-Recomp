@@ -442,6 +442,8 @@ void    d3d8_states_shutdown(void);
 /* Apply current D3D8 render states as D3D11 state objects */
 void    d3d8_states_apply(void);
 float   d3d8_depth_bias_scale(void);     /* RECOMP_D3D8_DEPTH_BIAS, 1 unless set */
+/* Move a viewport's depth range by offset, both ends kept within 0..1 */
+void    d3d8_offset_depth_range(float offset, float *min_depth, float *max_depth);
 
 /* Create sampler state from TSS and apply to slot */
 void    d3d8_states_apply_sampler(DWORD stage);

@@ -57,7 +57,7 @@ class BitStringTest(unittest.TestCase):
         lifted, _ = lift_basic_block(
             lifter, BasicBlock(start=0, instructions=[insn]))
         generated = chr(10).join(lifted)
-        self.assertIn("eax & 31", generated)
+        self.assertIn("(eax) & 31", generated)
         self.assertNotIn(">> 5", generated)
 
 
